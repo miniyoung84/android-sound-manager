@@ -74,7 +74,10 @@ def test_reinstall_uninstalls_only_this_app():
     ]
 
 
-def make_project(root: Path) -> Path:
+def make_project(repo: Path) -> Path:
+    """A minimal copy of this repository's layout: pyproject.toml next to android/."""
+    (repo / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+    root = repo / "android"
     (root / "app" / "src" / "main").mkdir(parents=True)
     (root / "app" / "build.gradle.kts").write_text(GRADLE)
     (root / "app" / "src" / "main" / "Main.kt").write_text("fun main() {}")
@@ -84,25 +87,39 @@ def make_project(root: Path) -> Path:
 def test_needs_build_when_apk_missing_or_older_than_source(tmp_path):
     root = make_project(tmp_path)
     assert companion.available(root)
-    assert companion.needs_build(root)  # never built
+    assert companion.needs_build(root, "debug")  # never built
 
-    apk = root / companion.APK_PATH
+    apk = companion.apk_path(root, "debug")
     apk.parent.mkdir(parents=True)
     apk.write_bytes(b"apk")
     source = root / "app" / "src" / "main" / "Main.kt"
     os.utime(source, (1_000_000, 1_000_000))
     os.utime(root / "app" / "build.gradle.kts", (1_000_000, 1_000_000))
     os.utime(apk, (2_000_000, 2_000_000))
-    assert not companion.needs_build(root)
+    assert not companion.needs_build(root, "debug")
 
     os.utime(source, (3_000_000, 3_000_000))  # source edited after the build
-    assert companion.needs_build(root)
+    assert companion.needs_build(root, "debug")
+
+
+def test_release_build_only_with_the_permanent_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOUNDMANAGER_SIGNING", str(tmp_path / "missing.properties"))
+    assert companion.variant() == "debug"
+    key = tmp_path / "keystore.properties"
+    key.write_text("storeFile=release.jks\n")
+    monkeypatch.setenv("SOUNDMANAGER_SIGNING", str(key))
+    assert companion.variant() == "release"
+    assert companion.apk_path(tmp_path).name == "app-release.apk"
 
 
 def test_not_available_outside_the_repository(tmp_path):
     assert not companion.available(tmp_path)
+    stray = tmp_path / "android" / "app"  # an "android" folder that isn't this repository
+    stray.mkdir(parents=True)
+    (stray / "build.gradle.kts").write_text(GRADLE)
+    assert not companion.available(tmp_path / "android")
     with pytest.raises(companion.CompanionError):
-        companion.build(tmp_path)
+        companion.build(tmp_path / "android")
 
 
 def test_build_without_java_explains(monkeypatch, tmp_path):

@@ -135,6 +135,52 @@ def test_restore_to_a_new_phone(saved, tmp_path):
         assert backup.plan_restore(phone, backup.read_manifest(zf)).is_empty()
 
 
+def test_undo_restore_puts_settings_back(saved, tmp_path):
+    phone = PhoneWithFiles(
+        {"/sdcard/Ringtones/mine.mp3": b"my own tone"},
+        contacts=[{"id": 7, "name": "Avery Example"}, {"id": 8, "name": "Blake Sample"}],
+    )
+    ps.set_default(phone, "ringtone", "/sdcard/Ringtones/mine.mp3")
+    phone_contacts.set_contact_ringtone(phone, 8, "/sdcard/Ringtones/mine.mp3")
+    journal = Journal(tmp_path / "j")
+    with backup.open_backup(saved) as zf:
+        plan = backup.plan_restore(phone, backup.read_manifest(zf))
+    undo = backup.restore(phone, saved, plan, journal)
+    assert phone.ringtone_file("ringtone") == "Alpha: theme.mp3"
+    assert phone.contact_file(7) == "bravo.ogg"
+
+    backup.undo_restore(phone, undo, journal)
+    assert phone.ringtone_file("ringtone") == "mine.mp3"
+    assert phone.contact_file(7) is None  # had no ringtone of its own before
+    assert phone.contact_file(8) == "mine.mp3"
+    assert "/sdcard/Ringtones/Alpha: theme.mp3" in phone.files  # added sounds stay
+
+    other = PhoneWithFiles()
+    other.serial = "FAKE2"
+    with pytest.raises(backup.BackupError):
+        backup.undo_restore(other, undo, journal)
+
+
+def test_undo_after_a_restore_cut_short(saved, tmp_path):
+    phone = PhoneWithFiles({"/sdcard/Ringtones/mine.mp3": b"my own tone"})
+    ps.set_default(phone, "ringtone", "/sdcard/Ringtones/mine.mp3")
+    journal = Journal(tmp_path / "j")
+    with backup.open_backup(saved) as zf:
+        plan = backup.plan_restore(phone, backup.read_manifest(zf))
+    undo = backup.RestoreUndo(phone.serial)
+    # 2 uploads + 3 writes for the ringtone (Samsung keeps 3 keys), then the cable goes
+    # while setting the notification sound.
+    phone.disconnect_after_writes = 6
+    with pytest.raises(adb.AdbError):
+        backup.restore(phone, saved, plan, journal, undo)
+    assert "ringtone" in undo.settings  # the change that did happen is recorded
+
+    phone.reconnect()
+    ps.recover_pending(phone, journal)
+    backup.undo_restore(phone, undo, journal)
+    assert phone.ringtone_file("ringtone") == "mine.mp3"
+
+
 def test_restore_skips_contacts_it_cant_match_for_sure(saved):
     phone = PhoneWithFiles(
         contacts=[
@@ -226,11 +272,45 @@ def test_sound_bigger_than_its_manifest_entry_is_refused(tmp_path):
     with zipfile.ZipFile(zpath, "w") as zf:
         zf.writestr("manifest.json", json.dumps(manifest()))
         zf.writestr("Ringtones/a.mp3", b"much more than three bytes")
-    with backup.open_backup(zpath) as zf:
+    with backup.open_backup(zpath) as zf, pytest.raises(backup.BackupError):
+        backup.read_manifest(zf)  # checked before anything is shown or changed
+
+
+def test_compressed_sounds_are_refused_so_zip_bombs_cant_work(tmp_path):
+    big = 50 * 1024 * 1024  # 50 MB of zeros squeezes into a few dozen KB
+    zpath = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps(manifest(files=[{"folder": "Ringtones", "file": "a.mp3", "size": big}])),
+        )
+        zf.writestr("Ringtones/a.mp3", b"\0" * big, compress_type=zipfile.ZIP_DEFLATED)
+    assert zpath.stat().st_size < 1024 * 1024
+    with backup.open_backup(zpath) as zf, pytest.raises(backup.BackupError):
+        backup.read_manifest(zf)
+
+
+def test_restore_checks_free_space_and_shows_size(saved):
+    phone = PhoneWithFiles()
+    phone.free_kb = 1000  # 1 MB free
+    with backup.open_backup(saved) as zf:
         m = backup.read_manifest(zf)
-        ref, size = m.files[0]
-        with pytest.raises(backup.BackupError):
-            backup.extract_sound(zf, ref, size, tmp_path / "out.mp3")
+    with pytest.raises(backup.BackupError, match="free space"):
+        backup.plan_restore(phone, m)
+    phone.free_kb = 50_000_000
+    assert "KB) to the phone" in backup.describe_plan(backup.plan_restore(phone, m))
+
+
+def test_odd_manifest_values_are_refused(tmp_path):
+    with pytest.raises(backup.BackupError):  # a boolean isn't a size
+        backup.parse_manifest(
+            manifest(files=[{"folder": "Ringtones", "file": "a.mp3", "size": True}])
+        )
+    zpath = tmp_path / "deep.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("manifest.json", "[" * 100_000 + "]" * 100_000)
+    with backup.open_backup(zpath) as zf, pytest.raises(backup.BackupError):
+        backup.read_manifest(zf)
 
 
 def test_not_a_backup(tmp_path):

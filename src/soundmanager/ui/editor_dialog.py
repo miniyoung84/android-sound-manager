@@ -398,9 +398,11 @@ class EditorDialog(QDialog):
 
     def _save_and_set(self, panel: FolderPanel, keys: list[str]) -> None:
         name = self.output_path().name
-        if self._loading or not self.main.confirm_send_and_set(panel, keys, name):
+        dev = self.main.device()
+        if self._loading or dev is None or not self.main.confirm_send_and_set(panel, keys, name):
             return
-        self.save(after=lambda path: panel.send_and_set(path, keys))
+        serial = dev.serial  # the phone the user confirmed for
+        self.save(after=lambda path: panel.send_and_set(path, keys, serial))
 
     def save(self, after: Callable[[Path], None] | None = None) -> None:
         if self._loading:

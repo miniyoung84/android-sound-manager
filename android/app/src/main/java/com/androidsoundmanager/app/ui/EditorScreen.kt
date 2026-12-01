@@ -185,7 +185,21 @@ fun SoundEditor(
                     val plain = repo.audioType(source.uri)
                     if (edit.isUntouched(an.durationMs) && plain != null) {
                         // Nothing changed: keep the original audio exactly (no re-encoding).
-                        repo.save(saveType, name, plain.first, plain.second) { repo.copy(source.uri, it) }
+                        // Copied to a temp file and checked again first: the file may come
+                        // from another app, which could hand over different bytes this time.
+                        val temp = File.createTempFile("copy", ".${plain.second}", context.cacheDir)
+                        try {
+                            temp.outputStream().use { repo.copy(source.uri, it) }
+                            val check = AudioEngine.analyze(context, Uri.fromFile(temp))
+                            if (abs(check.durationMs - an.durationMs) > 1_000) {
+                                throw EditError("The file changed while it was being saved.")
+                            }
+                            repo.save(saveType, name, plain.first, plain.second) { out ->
+                                temp.inputStream().use { it.copyTo(out) }
+                            }
+                        } finally {
+                            temp.delete()
+                        }
                     } else {
                         val temp = File.createTempFile("edit", ".m4a", context.cacheDir)
                         try {

@@ -339,7 +339,9 @@ def test_editor_save_and_set(window, tmp_path, monkeypatch):
     entries = dict(menu_entries(dialog.save_set_menu))
     sent = []
     alarms = window.folder_panel("Alarms")
-    monkeypatch.setattr(alarms, "send_and_set", lambda path, keys: sent.append((path, keys)))
+    monkeypatch.setattr(
+        alarms, "send_and_set", lambda path, keys, serial: sent.append((path, keys, serial))
+    )
 
     monkeypatch.setattr(mw, "_message", lambda *a, **k: False)
     entries["As alarm…"].trigger()
@@ -349,8 +351,19 @@ def test_editor_save_and_set(window, tmp_path, monkeypatch):
     monkeypatch.setattr(mw, "_message", lambda *a, **k: True)
     entries["As alarm…"].trigger()
     assert wait_until(lambda: sent and not window.media_runner.busy)
-    assert sent == [(lib / "source (edit).mp3", ["alarm"])]  # the fixture's key for alarms
+    # "alarm" is the fixture's key for alarms; FAKE1 is the phone the user confirmed for.
+    assert sent == [(lib / "source (edit).mp3", ["alarm"], "FAKE1")]
     assert sent[0][0].read_bytes() == b"rendered"
+
+
+def test_send_and_set_does_nothing_if_the_phone_changed(window, tmp_path, monkeypatch):
+    shown, pushed = [], []
+    monkeypatch.setattr(mw, "_message", lambda _p, _t, text, **k: shown.append(text))
+    monkeypatch.setattr(adb.AdbDevice, "push", lambda *a, **k: pushed.append(a))
+    window.folder_panel("Alarms").send_and_set(tmp_path / "x.mp3", ["alarm"], "OTHER-PHONE")
+    QCoreApplication.processEvents()
+    assert pushed == [] and window.calls == []
+    assert "isn't connected" in shown[0]
 
 
 def test_editor_save_and_set_needs_phone(window, tmp_path, monkeypatch):
@@ -467,7 +480,7 @@ def test_phone_app_button_offers_update_and_confirms(window, monkeypatch):
     assert wait_until(lambda: window.app_button.text().startswith("Update"))
     assert window.app_button.text() == "Update phone app (0.2.0 → 0.3.0)"
     installs = []
-    monkeypatch.setattr(companion, "needs_build", lambda *a: False)
+    monkeypatch.setattr(companion, "needs_build", lambda *a, **k: False)
     monkeypatch.setattr(companion, "install", lambda dev, apk: installs.append(apk))
 
     questions = []
@@ -484,7 +497,7 @@ def test_phone_app_button_offers_update_and_confirms(window, monkeypatch):
 
 
 def test_phone_app_signature_mismatch_asks_before_uninstalling(window, monkeypatch):
-    monkeypatch.setattr(companion, "needs_build", lambda *a: False)
+    monkeypatch.setattr(companion, "needs_build", lambda *a, **k: False)
 
     def refuse(dev, apk):
         raise companion.SignatureMismatch("signed on a different computer")
@@ -529,7 +542,13 @@ def test_backup_and_restore_buttons(window, monkeypatch, tmp_path):
         )
         zf.writestr("Alarms/wake.mp3", b"x")
     restored = []
-    monkeypatch.setattr(backup, "restore", lambda *a: restored.append(a))
+
+    def fake_restore(dev, source, plan, journal, undo):
+        restored.append(source)
+        undo.settings["ringtone"] = "content://old"  # what a real restore records
+        return undo
+
+    monkeypatch.setattr(backup, "restore", fake_restore)
     # The planner itself is tested in test_backup.py against a fake phone.
     monkeypatch.setattr(
         backup,
@@ -543,6 +562,16 @@ def test_backup_and_restore_buttons(window, monkeypatch, tmp_path):
     assert wait_until(lambda: shown and not window.runner.busy)
     assert shown == ["Restore"] and restored == []  # declined
 
+    assert window.undo_restore_button.isHidden()
     monkeypatch.setattr(mw, "_message", lambda *a, **k: True)
     window.restore_phone()
     assert wait_until(lambda: restored and not window.runner.busy)
+    assert not window.undo_restore_button.isHidden()
+    assert window.undo_restore_button.isEnabled()
+
+    undone = []
+    monkeypatch.setattr(backup, "undo_restore", lambda dev, undo, journal: undone.append(undo))
+    window.undo_restore()
+    assert wait_until(lambda: undone and not window.runner.busy)
+    assert undone[0].settings == {"ringtone": "content://old"}
+    assert window.undo_restore_button.isHidden()

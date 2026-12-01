@@ -29,7 +29,7 @@ USB-connected Android phone, from both the desktop and the phone.
 | ✅ | Phone app: browse, preview, and set default sounds; per-contact ringtones | Phone app |
 | ✅ | Phone app: add any audio or video file (or Share one to it from any app), edit a copy (trim, fade, volume, normalize), delete to trash | Phone app |
 | ✅ | Save (or send) and set as ringtone / notification / alarm in one step, always with a confirmation | Desktop + phone app |
-| ✅ | Back up the phone's sounds, default sounds, and contact ringtones to one file; restore it to any phone | Desktop |
+| ✅ | Back up the phone's sounds, default sounds, and contact ringtones to one file; restore it to any phone (with Undo) | Desktop |
 | ✅ | Install or update the phone app from the desktop (builds it from this repo if needed) | Desktop |
 
 ✅ done · 🧩 backend only · ⏳ planned
@@ -64,7 +64,11 @@ select it with one tap.
   to repeat, so a restore cut short by a disconnect can simply be run again.
 - **Phone app installs:** `adb install -r` with the APK built from this repo. It never grants
   permissions or downgrades; if the phone's copy was signed elsewhere you're asked before it is
-  uninstalled.
+  uninstalled. Only the optimised, non-debuggable release build is signed with the permanent
+  key; debug builds keep the usual per-computer debug key.
+- **Shared files (phone app):** only content links the sending app actually granted access to,
+  never `file://` links or this app's own providers; unedited copies are checked again before
+  they're saved.
 
 ## TODO
 
@@ -137,9 +141,9 @@ Roughly in build order. Check items off as they land.
       APK from this repo when the source changed (low priority, no Gradle daemon left running),
       then `adb install -r`
 - [x] Back up the phone's sounds, defaults, and contact ringtones to one `.zip`; restore it to the
-      same or a new phone (contacts matched by name, nothing replaced, safe to re-run)
-- [ ] Permanent signing key for the phone app (kept out of the repo) so updates keep working
-      from any PC
+      same or a new phone (contacts matched by name, nothing replaced, safe to re-run, Undo)
+- [x] Permanent signing key for the phone app, kept outside the repo
+      (`scripts\make_signing_key.ps1`); the desktop installs the optimised release build
 - [ ] Wireless ADB pairing as an alternative to USB
 
 ### Later / maybe
@@ -202,6 +206,19 @@ changes apply the next time you open it. To pin it, open it from the Start Menu 
 
 Any external tool can be pointed at a specific executable with an environment variable, for
 example `SOUNDMANAGER_ADB`, `SOUNDMANAGER_FFMPEG`, `SOUNDMANAGER_FFPROBE`, or `SOUNDMANAGER_NODE`.
+
+### Phone app signing key (one time)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\make_signing_key.ps1
+```
+
+This creates the key that signs the phone app in `%USERPROFILE%\.soundmanager\signing`
+(outside the repo; never commit it). With it, the desktop's **Install/Update phone app** button
+builds the optimised release version, and updates keep installing over each other from any PC
+that has a copy of that folder. **Back the folder up somewhere private**: if it's lost, the phone
+app has to be uninstalled once before a newly signed version can be installed. Without a key,
+the desktop installs the debug build instead.
 
 ## Project layout
 

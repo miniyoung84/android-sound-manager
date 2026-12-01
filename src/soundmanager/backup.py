@@ -45,6 +45,7 @@ MAX_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
 MAX_FILES = 5000
 MAX_CONTACTS = 20000
 MAX_NAME_CHARS = 500
+SPACE_MARGIN = 200 * 1024 * 1024  # always leave the phone this much free space
 
 # Sound type (phone_sounds.SOUND_KEYS) for each folder, and the reverse.
 FOLDER_SOUND = {"Ringtones": "ringtone", "Notifications": "notification", "Alarms": "alarm"}
@@ -126,7 +127,7 @@ def parse_manifest(data: dict) -> Manifest:
     for f in raw_files:
         ref = _ref(f)
         size = f.get("size")
-        if not isinstance(size, int) or not 0 <= size <= MAX_FILE_BYTES:
+        if type(size) is not int or not 0 <= size <= MAX_FILE_BYTES:  # (bool isn't a size)
             raise BackupError(f"“{ref.file}” in the backup is too large.")
         key = (ref.folder, ref.file.lower())
         if key in seen:
@@ -148,7 +149,7 @@ def parse_manifest(data: dict) -> Manifest:
         if not isinstance(c, dict):
             raise BackupError("The backup file is damaged (a contact entry isn't valid).")
         cid, name = c.get("id"), c.get("name")
-        if not isinstance(cid, int) or not isinstance(name, str) or len(name) > MAX_NAME_CHARS:
+        if type(cid) is not int or not isinstance(name, str) or len(name) > MAX_NAME_CHARS:
             raise BackupError("The backup file is damaged (a contact entry isn't valid).")
         contacts.append((cid, name, _ref(c.get("sound"))))
 
@@ -171,9 +172,24 @@ def read_manifest(zf: zipfile.ZipFile) -> Manifest:
         raw = f.read(MAX_MANIFEST_BYTES + 1)
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise BackupError("The backup file is damaged (its index can't be read).") from exc
-    return parse_manifest(data)
+    manifest = parse_manifest(data)
+    # Check every sound up front, before anything is shown or changed. Sounds must be stored
+    # uncompressed (as create_backup writes them), so a small file can't unpack to gigabytes.
+    for ref, size in manifest.files:
+        _sound_entry(zf, ref, size)
+    return manifest
+
+
+def _sound_entry(zf: zipfile.ZipFile, ref: SoundRef, size: int) -> zipfile.ZipInfo:
+    try:
+        info = zf.getinfo(ref.entry)
+    except KeyError as exc:
+        raise BackupError(f"“{ref.file}” is missing from the backup.") from exc
+    if info.compress_type != zipfile.ZIP_STORED or info.file_size != size:
+        raise BackupError(f"“{ref.file}” in the backup is damaged.")
+    return info
 
 
 def open_backup(path: Path) -> zipfile.ZipFile:
@@ -189,12 +205,7 @@ def extract_sound(zf: zipfile.ZipFile, ref: SoundRef, size: int, dest: Path) -> 
     The zip member is looked up by its exact expected name; member names are never used to
     build paths on the PC.
     """
-    try:
-        info = zf.getinfo(ref.entry)
-    except KeyError as exc:
-        raise BackupError(f"“{ref.file}” is missing from the backup.") from exc
-    if info.file_size != size:
-        raise BackupError(f"“{ref.file}” in the backup is damaged.")
+    info = _sound_entry(zf, ref, size)
     written = 0
     with zf.open(info) as src, open(dest, "wb") as out:
         while chunk := src.read(1024 * 1024):
@@ -317,6 +328,21 @@ class RestorePlan:
     def is_empty(self) -> bool:
         return not (self.uploads or self.defaults or self.contacts)
 
+    @property
+    def upload_bytes(self) -> int:
+        return sum(size for _ref, size, _name in self.uploads)
+
+
+def free_bytes(dev: AdbDevice) -> int | None:
+    """Free space in the phone's shared storage, or None if it can't be read."""
+    out = dev.shell("df -k /sdcard")
+    lines = [line.split() for line in out.strip().splitlines()]
+    try:
+        header, values = lines[0], lines[-1]
+        return int(values[header.index("Available")]) * 1024
+    except (IndexError, ValueError):
+        return None
+
 
 def _same_or_renamed(original: str, name: str) -> bool:
     """True for `tone.mp3` itself or a copy saved as `tone (2).mp3` (ignoring case)."""
@@ -348,6 +374,14 @@ def plan_restore(dev: AdbDevice, manifest: Manifest) -> RestorePlan:
             taken.add(name.lower())
             uploads.append((ref, size, name))
             remote[(folder, ref.file.lower())] = f"{remote_dir}/{name}"
+
+    needed = sum(size for _ref, size, _name in uploads)
+    free = free_bytes(dev)
+    if needed and free is not None and needed + SPACE_MARGIN > free:
+        raise BackupError(
+            f"The phone doesn't have enough free space for this backup "
+            f"({needed / 2**20:.0f} MB needed, {free / 2**20:.0f} MB free)."
+        )
 
     available = {
         k for sound in phone_sounds.SOUND_KEYS for k in phone_sounds.available_keys(dev, sound)
@@ -393,7 +427,9 @@ def describe_plan(plan: RestorePlan) -> str:
     """Plain-text summary for the confirmation dialog."""
     lines = []
     if plan.uploads:
-        lines.append(f"Copy {len(plan.uploads)} sound(s) to the phone.")
+        size = plan.upload_bytes
+        shown = f"{size / 2**20:.1f} MB" if size >= 2**20 else f"{max(1, round(size / 1024))} KB"
+        lines.append(f"Copy {len(plan.uploads)} sound(s) ({shown}) to the phone.")
     if plan.already_there:
         lines.append(f"{plan.already_there} sound(s) are already on the phone.")
     for key, old, ref in plan.defaults:
@@ -423,10 +459,31 @@ def _key_label(key: str) -> str:
     return _KEY_LABELS.get(key, key)
 
 
+@dataclass
+class RestoreUndo:
+    """What a restore changed, so it can be put back. Filled in as each change succeeds."""
+
+    serial: str
+    settings: phone_sounds.Snapshot = field(default_factory=dict)  # previous setting values
+    contacts: dict[int, str | None] = field(default_factory=dict)  # contact id -> old URI
+
+    def is_empty(self) -> bool:
+        return not (self.settings or self.contacts)
+
+
 def restore(
-    dev: AdbDevice, backup: Path, plan: RestorePlan, journal: Journal | None = None
-) -> None:
-    """Carry out *plan*: upload sounds, then set defaults, then contact ringtones."""
+    dev: AdbDevice,
+    backup: Path,
+    plan: RestorePlan,
+    journal: Journal | None = None,
+    undo: RestoreUndo | None = None,
+) -> RestoreUndo:
+    """Carry out *plan*: upload sounds, then set defaults, then contact ringtones.
+
+    Returns (and fills *undo* as it goes, so a restore cut short can still be undone) the
+    previous settings. Undo leaves the added sounds in place; it only puts the settings back.
+    """
+    undo = undo if undo is not None else RestoreUndo(dev.serial)
     with open_backup(backup) as zf, tempfile.TemporaryDirectory(prefix="asm-restore-") as tmp:
         for ref, size, name in plan.uploads:
             local = Path(tmp) / safe_local_name(name)
@@ -434,9 +491,23 @@ def restore(
             dev.push(local, SOUND_FOLDERS[ref.folder], name=name)
             local.unlink()
     for key, _old, ref in plan.defaults:
-        phone_sounds.set_default(dev, key, plan.phone_path(ref), journal)
+        old = phone_sounds.set_default(dev, key, plan.phone_path(ref), journal)
+        for k, v in old.items():
+            undo.settings.setdefault(k, v)
     for contact_id, ref in plan.contacts:
-        phone_contacts.set_contact_ringtone(dev, contact_id, plan.phone_path(ref))
+        old_uri = phone_contacts.set_contact_ringtone(dev, contact_id, plan.phone_path(ref))
+        undo.contacts.setdefault(contact_id, old_uri)
+    return undo
+
+
+def undo_restore(dev: AdbDevice, undo: RestoreUndo, journal: Journal | None = None) -> None:
+    """Put back the default sounds and contact ringtones a restore changed."""
+    if dev.serial != undo.serial:
+        raise BackupError("That restore was made on a different phone.")
+    if undo.settings:
+        phone_sounds.restore(dev, undo.settings, journal)
+    for contact_id, old_uri in undo.contacts.items():
+        phone_contacts.restore_contact_ringtone(dev, contact_id, old_uri)
 
 
 def default_backup_name() -> str:

@@ -34,6 +34,7 @@ class FakePhone:
         self.sms_app = "com.google.android.apps.messaging"
         self.notification_dump = ""
         self.launcher_apps: list[str] = []
+        self.free_kb = 50_000_000  # 50 GB free
         if samsung:
             for key in ("ringtone", "notification_sound", "alarm_alert"):
                 self.settings.setdefault(key + "_CONSTANT_PATH", "?path=%2Fsystem%2Fx.ogg")
@@ -87,6 +88,11 @@ class FakePhone:
                 return self.sms_app + "\n"
             case ["input", "keyevent", _]:
                 return ""
+            case ["df", "-k", _]:
+                return (
+                    "Filesystem     1K-blocks     Used Available Use% Mounted on\n"
+                    f"/dev/fuse      500000000 1000000 {self.free_kb} 1% /storage/emulated\n"
+                )
             case ["dumpsys", "notification", "--noredact"]:
                 return self.notification_dump
             case ["cmd", "package", "query-activities", "--components", *_]:

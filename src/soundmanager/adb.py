@@ -9,6 +9,7 @@ import re
 import secrets
 import shlex
 import subprocess
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
@@ -96,11 +97,15 @@ def safe_local_name(name: str) -> str:
 
 
 def valid_phone_file_name(name: str) -> bool:
-    """A plain, visible file name for a sound folder (no paths, no control characters)."""
+    """A plain, visible file name for a sound folder: no paths, no control or invisible
+    formatting characters (e.g. right-to-left overrides that disguise a name), and no leading
+    dot or trailing space/dot."""
     return (
         0 < len(name) <= 200
         and not name.startswith(".")
-        and not any(c in name for c in "/\\\x00\n\r")
+        and not name.endswith((" ", "."))
+        and not any(c in name for c in "/\\")
+        and not any(unicodedata.category(c) in ("Cc", "Cf") for c in name)
     )
 
 
@@ -176,7 +181,10 @@ def _run(args: list[str], timeout: float = 60) -> str:
     except subprocess.TimeoutExpired as exc:
         raise AdbError(f"adb timed out: {' '.join(args[:3])}") from exc
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
+        # Never put a shell command's output into the error: errors are logged and shown, and
+        # that output can be private (notification text, contact names).
+        is_shell = "shell" in args[:3]
+        detail = (proc.stderr if is_shell else (proc.stderr or proc.stdout)).strip()[:1000]
         if not detail:
             # adb itself killed or cut off reports -1 (4294967295 on Windows); anything else is
             # just the phone-side command failing quietly.

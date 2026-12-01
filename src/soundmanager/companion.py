@@ -17,8 +17,12 @@ from pathlib import Path
 from .adb import AdbDevice, AdbError
 
 PACKAGE = "com.androidsoundmanager.app"
-ANDROID_DIR = Path(__file__).resolve().parents[2] / "android"
-APK_PATH = Path("app/build/outputs/apk/debug/app-debug.apk")
+REPO_DIR = Path(__file__).resolve().parents[2]
+ANDROID_DIR = REPO_DIR / "android"
+APK_PATHS = {
+    "release": Path("app/build/outputs/apk/release/app-release.apk"),
+    "debug": Path("app/build/outputs/apk/debug/app-debug.apk"),
+}
 # Files whose changes mean the APK has to be rebuilt.
 SOURCE_PATHS = (
     Path("app/src/main"),
@@ -47,8 +51,29 @@ class Version:
 
 
 def available(android_dir: Path = ANDROID_DIR) -> bool:
-    """True when the app's source is here (running from the repository)."""
-    return (android_dir / "app" / "build.gradle.kts").is_file()
+    """True when the app's source is here: running from this repository (next to its
+    pyproject.toml), never some other folder that happens to be called "android"."""
+    return (android_dir / "app" / "build.gradle.kts").is_file() and (
+        android_dir.parent / "pyproject.toml"
+    ).is_file()
+
+
+def signing_file() -> Path:
+    """Where the permanent signing key's settings live (outside the repository); see
+    scripts/make_signing_key.ps1. Must match android/app/build.gradle.kts."""
+    if env := os.environ.get("SOUNDMANAGER_SIGNING"):
+        return Path(env)
+    return Path.home() / ".soundmanager" / "signing" / "keystore.properties"
+
+
+def variant() -> str:
+    """Which build to install: `release` (optimised, signed with the permanent key) when that
+    key exists, else `debug` (signed with this computer's debug key)."""
+    return "release" if signing_file().is_file() else "debug"
+
+
+def apk_path(android_dir: Path = ANDROID_DIR, kind: str | None = None) -> Path:
+    return android_dir / APK_PATHS[kind or variant()]
 
 
 def parse_source_version(gradle_text: str) -> Version | None:
@@ -93,12 +118,14 @@ def _newest_mtime(paths: list[Path]) -> float:
     return newest
 
 
-def needs_build(android_dir: Path = ANDROID_DIR) -> bool:
-    """True if the APK is missing or older than the app's source."""
-    apk = android_dir / APK_PATH
+def needs_build(android_dir: Path = ANDROID_DIR, kind: str | None = None) -> bool:
+    """True if the APK is missing or older than the app's source (or the signing key)."""
+    apk = apk_path(android_dir, kind)
     if not apk.is_file():
         return True
     sources = [android_dir / p for p in SOURCE_PATHS]
+    if (kind or variant()) == "release":
+        sources.append(signing_file())
     return _newest_mtime(sources) > apk.stat().st_mtime
 
 
@@ -119,15 +146,16 @@ def find_java_home() -> Path:
     )
 
 
-def build(android_dir: Path = ANDROID_DIR) -> Path:
+def build(android_dir: Path = ANDROID_DIR, kind: str | None = None) -> Path:
     """Build the APK. Runs Gradle at low priority without leaving a background daemon."""
     if not available(android_dir):
         raise CompanionError("The phone app's source isn't here, so it can't be built.")
+    kind = kind or variant()
     gradlew = android_dir / ("gradlew.bat" if os.name == "nt" else "gradlew")
     env = dict(os.environ, JAVA_HOME=str(find_java_home()))
     cmd = [
         str(gradlew),
-        "assembleDebug",
+        "assembleRelease" if kind == "release" else "assembleDebug",
         "--no-daemon",
         "--priority",
         "low",
@@ -153,7 +181,7 @@ def build(android_dir: Path = ANDROID_DIR) -> Path:
         raise CompanionError("Building the phone app took too long and was stopped.") from exc
     except OSError as exc:
         raise CompanionError(f"Couldn't start the build: {exc}") from exc
-    apk = android_dir / APK_PATH
+    apk = apk_path(android_dir, kind)
     if proc.returncode != 0 or not apk.is_file():
         tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-12:])
         raise CompanionError(f"Building the phone app failed:\n\n{tail}")

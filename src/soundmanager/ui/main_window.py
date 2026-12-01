@@ -247,13 +247,21 @@ class FolderPanel(PhonePanel):
             return
         self._apply_default(keys, lambda: target.path)
 
-    def send_and_set(self, local: Path, keys: list[str]) -> None:
+    def send_and_set(self, local: Path, keys: list[str], serial: str) -> None:
         """Upload *local* (renamed if the name is taken) and make it the default for *keys*.
 
-        The caller has already asked the user to confirm.
+        The caller has already asked the user to confirm, for the phone *serial*; if a
+        different phone is connected by now, nothing is changed.
         """
         dev = self.main.device()
-        if not dev or not keys:
+        if not keys:
+            return
+        if dev is None or dev.serial != serial:
+            _message(
+                self,
+                f"Set {self.sound_name}",
+                "The phone you chose isn't connected any more, so nothing was sent or changed.",
+            )
             return
         remote_dir = self.remote_dir
 
@@ -427,6 +435,9 @@ class MainWindow(QMainWindow):
         self.restore_button = QPushButton("Restore…")
         self.restore_button.setToolTip("Put a backup's sounds and settings back on the phone")
         self.restore_button.clicked.connect(self.restore_phone)
+        self.restore_undo: backup.RestoreUndo | None = None
+        self.undo_restore_button = QPushButton("Undo restore")
+        self.undo_restore_button.clicked.connect(self.undo_restore)
 
         top = QHBoxLayout()
         top.addWidget(QLabel("Phone:"))
@@ -435,6 +446,7 @@ class MainWindow(QMainWindow):
         top.addWidget(self.app_button)
         top.addWidget(self.backup_button)
         top.addWidget(self.restore_button)
+        top.addWidget(self.undo_restore_button)
 
         self.tabs = QTabWidget()
         self.library_panel = LibraryPanel(self, library_dir or library.DEFAULT_LIBRARY)
@@ -493,6 +505,11 @@ class MainWindow(QMainWindow):
         phone_free = dev is not None and not self.runner.busy
         self.backup_button.setEnabled(phone_free)
         self.restore_button.setEnabled(phone_free)
+        undo = self.restore_undo
+        self.undo_restore_button.setVisible(undo is not None)
+        self.undo_restore_button.setEnabled(
+            phone_free and undo is not None and dev is not None and dev.serial == undo.serial
+        )
         self.app_button.setEnabled(dev is not None and not self._app_busy)
         installed = self._installed_app(dev)
         src = self._app_source
@@ -674,7 +691,9 @@ class MainWindow(QMainWindow):
             return
         self._app_source = companion.source_version()
         src, installed = self._app_source, self._installed_app(dev)
-        build_first = companion.needs_build()
+        kind = companion.variant()
+        build_first = companion.needs_build(kind=kind)
+        apk = companion.apk_path(kind=kind)
         new = src.name if src else "the latest version"
         if installed and src and installed.code >= src.code and not build_first:
             question = (
@@ -700,9 +719,9 @@ class MainWindow(QMainWindow):
             return
 
         def work():
-            apk = companion.build() if build_first else companion.ANDROID_DIR / companion.APK_PATH
+            if build_first:
+                companion.build(kind=kind)
             companion.install(dev, apk)
-            return apk
 
         def failed(exc):
             if not isinstance(exc, companion.SignatureMismatch):
@@ -714,7 +733,6 @@ class MainWindow(QMainWindow):
                 "sounds, default sounds and contact ringtones are not affected."
             )
             if _message(self, "Phone app", question, ask=True):
-                apk = companion.ANDROID_DIR / companion.APK_PATH
                 self._phone_app_task(lambda: companion.reinstall(dev, apk), "Reinstalling")
 
         self._phone_app_task(
@@ -800,21 +818,56 @@ class MainWindow(QMainWindow):
                 _message(self, "Restore", "The phone already has everything in this backup.")
                 return
             question = "Restore this backup to the phone?\n\n" + backup.describe_plan(plan)
-            question += "\n\nNo sound already on the phone is replaced."
+            question += "\n\nNo sound already on the phone is replaced, and you can undo it."
             if not _message(self, "Restore", question, ask=True):
                 return
             self.status("Restoring…", 0)
+            undo = backup.RestoreUndo(dev.serial)  # filled as each change succeeds
+
+            def remember_undo():
+                if not undo.is_empty():
+                    self.restore_undo = undo
+                self._update_top_buttons()
 
             def done(_):
+                remember_undo()
                 self.statusBar().clearMessage()
-                self.status("Backup restored.")
+                self.status("Backup restored. Use “Undo restore” to put the old settings back.")
                 self.refresh_panels()
 
+            def failed(exc):
+                remember_undo()
+                self._task_failed(exc)
+
             self.runner.submit(
-                lambda: backup.restore(dev, source, plan, self.journal), done, self._task_failed
+                lambda: backup.restore(dev, source, plan, self.journal, undo), done, failed
             )
 
         self.runner.submit(plan_work, planned, self._task_failed)
+
+    def undo_restore(self) -> None:
+        dev, undo = self.device(), self.restore_undo
+        if dev is None or undo is None or self.runner.busy:
+            return
+        if dev.serial != undo.serial:
+            _message(self, "Different phone", "That restore was made on a different phone.")
+            return
+        question = (
+            "Put back the default sounds and contact ringtones from before the restore?\n\n"
+            "The sounds it added stay on the phone."
+        )
+        if not _message(self, "Undo restore", question, ask=True):
+            return
+
+        def done(_):
+            self.restore_undo = None
+            self._update_top_buttons()
+            self.status("Restore undone.")
+            self.refresh_panels()
+
+        self.runner.submit(
+            lambda: backup.undo_restore(dev, undo, self.journal), done, self._task_failed
+        )
 
     def _task_failed(self, exc: BaseException) -> None:
         self.statusBar().clearMessage()

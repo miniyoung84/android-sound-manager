@@ -45,9 +45,41 @@ def test_valid_phone_file_name_rejects_paths_and_hidden_files():
     from soundmanager.adb import valid_phone_file_name
 
     assert valid_phone_file_name("My tone: v2?.mp3")  # fine on Android
-    for bad in ("", ".hidden.mp3", "../x.mp3", "a/b.mp3", "a\\b.mp3", "a\nb.mp3", "a\x00.mp3"):
-        assert not valid_phone_file_name(bad), bad
+    assert valid_phone_file_name("Café señal 😀.mp3")
+    bad_names = (
+        "",
+        ".hidden.mp3",
+        "../x.mp3",
+        "a/b.mp3",
+        "a\\b.mp3",
+        "a\nb.mp3",
+        "a\x00.mp3",
+        "a\tb.mp3",
+        "a\x1bb.mp3",
+        "tone‮3pm.exe",  # right-to-left override: would display as "toneexe.mp3"
+        "tone.mp3 ",
+        "tone.",
+    )
+    for bad in bad_names:
+        assert not valid_phone_file_name(bad), repr(bad)
     assert not valid_phone_file_name("x" * 201)
+
+
+def test_shell_output_never_goes_into_errors(monkeypatch):
+    """A failing shell command's output can be private (notification text, contact names)."""
+    import subprocess
+
+    import pytest
+
+    from soundmanager import adb
+
+    monkeypatch.setattr(adb, "find_tool", lambda name: "adb")
+    secret = "Row: 0 display_name=Private Person"
+    result = subprocess.CompletedProcess([], 1, stdout=secret, stderr="")
+    monkeypatch.setattr(adb.subprocess, "run", lambda *a, **k: result)
+    with pytest.raises(adb.AdbError) as err:
+        adb.AdbDevice("FAKE1").shell("content query --uri x")
+    assert "Private Person" not in str(err.value)
 
 
 def test_install_and_uninstall_are_checked():
