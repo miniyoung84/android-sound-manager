@@ -463,7 +463,7 @@ def _key_label(key: str) -> str:
 class RestoreUndo:
     """What a restore changed, so it can be put back. Filled in as each change succeeds."""
 
-    serial: str
+    phone_id: str  # the phone it was made on (Device.key)
     settings: phone_sounds.Snapshot = field(default_factory=dict)  # previous setting values
     contacts: dict[int, str | None] = field(default_factory=dict)  # contact id -> old URI
 
@@ -483,7 +483,7 @@ def restore(
     Returns (and fills *undo* as it goes, so a restore cut short can still be undone) the
     previous settings. Undo leaves the added sounds in place; it only puts the settings back.
     """
-    undo = undo if undo is not None else RestoreUndo(dev.serial)
+    undo = undo if undo is not None else RestoreUndo(dev.phone_id)
     with open_backup(backup) as zf, tempfile.TemporaryDirectory(prefix="asm-restore-") as tmp:
         for ref, size, name in plan.uploads:
             local = Path(tmp) / safe_local_name(name)
@@ -502,7 +502,7 @@ def restore(
 
 def undo_restore(dev: AdbDevice, undo: RestoreUndo, journal: Journal | None = None) -> None:
     """Put back the default sounds and contact ringtones a restore changed."""
-    if dev.serial != undo.serial:
+    if dev.phone_id != undo.phone_id:
         raise BackupError("That restore was made on a different phone.")
     if undo.settings:
         phone_sounds.restore(dev, undo.settings, journal)

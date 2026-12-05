@@ -41,6 +41,7 @@ from .common import (
 from .contacts_panel import ContactsPanel
 from .library_panel import LibraryPanel
 from .tasks import TaskRunner
+from .wifi_dialog import WifiDialog
 
 AUDIO_FILTER = "Audio files (" + " ".join(f"*{e}" for e in AUDIO_EXTENSIONS) + ");;All files (*)"
 DEFAULT_LIBRARY = library.DEFAULT_LIBRARY
@@ -76,7 +77,7 @@ class FolderPanel(PhonePanel):
         self.keys: list[str] = []
         self.defaults: dict[str, phone_sounds.DefaultSound] = {}
         self.undo_snapshot: phone_sounds.Snapshot | None = None
-        self.undo_serial = ""  # undo only ever applies to the phone it was made on
+        self.undo_phone = ""  # undo only ever applies to the phone it was made on
         self.undo_text = ""
         self._refresh_token = 0
 
@@ -247,16 +248,16 @@ class FolderPanel(PhonePanel):
             return
         self._apply_default(keys, lambda: target.path)
 
-    def send_and_set(self, local: Path, keys: list[str], serial: str) -> None:
+    def send_and_set(self, local: Path, keys: list[str], phone_id: str) -> None:
         """Upload *local* (renamed if the name is taken) and make it the default for *keys*.
 
-        The caller has already asked the user to confirm, for the phone *serial*; if a
+        The caller has already asked the user to confirm, for the phone *phone_id*; if a
         different phone is connected by now, nothing is changed.
         """
         dev = self.main.device()
         if not keys:
             return
-        if dev is None or dev.serial != serial:
+        if dev is None or dev.phone_id != phone_id:
             _message(
                 self,
                 f"Set {self.sound_name}",
@@ -289,7 +290,7 @@ class FolderPanel(PhonePanel):
 
         def remember_undo():
             if snapshot:
-                self.undo_snapshot, self.undo_serial = dict(snapshot), dev.serial
+                self.undo_snapshot, self.undo_phone = dict(snapshot), dev.phone_id
                 self.undo_text = f"{self.sound_name} change"
 
         def done(_):
@@ -312,7 +313,7 @@ class FolderPanel(PhonePanel):
         dev = self.main.device()
         if not dev or not self.undo_snapshot:
             return
-        if dev.serial != self.undo_serial:
+        if dev.phone_id != self.undo_phone:
             _message(self, "Different phone", "That change was made on a different phone.")
             return
         snapshot, journal = self.undo_snapshot, self.main.journal
@@ -438,10 +439,14 @@ class MainWindow(QMainWindow):
         self.restore_undo: backup.RestoreUndo | None = None
         self.undo_restore_button = QPushButton("Undo restore")
         self.undo_restore_button.clicked.connect(self.undo_restore)
+        self.wifi_button = QPushButton("Wi-Fi…")
+        self.wifi_button.setToolTip("Connect to the phone over Wi-Fi (wireless debugging)")
+        self.wifi_button.clicked.connect(self.connect_wifi)
 
         top = QHBoxLayout()
         top.addWidget(QLabel("Phone:"))
         top.addWidget(self.device_combo)
+        top.addWidget(self.wifi_button)
         top.addStretch()
         top.addWidget(self.app_button)
         top.addWidget(self.backup_button)
@@ -508,7 +513,7 @@ class MainWindow(QMainWindow):
         undo = self.restore_undo
         self.undo_restore_button.setVisible(undo is not None)
         self.undo_restore_button.setEnabled(
-            phone_free and undo is not None and dev is not None and dev.serial == undo.serial
+            phone_free and undo is not None and dev is not None and dev.phone_id == undo.phone_id
         )
         self.app_button.setEnabled(dev is not None and not self._app_busy)
         installed = self._installed_app(dev)
@@ -548,7 +553,8 @@ class MainWindow(QMainWindow):
     def device(self) -> adb.AdbDevice | None:
         i = self.device_combo.currentIndex() if hasattr(self, "device_combo") else -1
         if 0 <= i < len(self.devices) and self.devices[i].ready:
-            return adb.AdbDevice(self.devices[i].serial)
+            d = self.devices[i]
+            return adb.AdbDevice(d.serial, d.key)
         return None
 
     def add_set_on_phone_actions(
@@ -596,8 +602,10 @@ class MainWindow(QMainWindow):
         name = self.names.get(d.serial)
         if name and d.ready:
             model = d.model.replace("_", "-")
-            return f"{name} ({model})" if model else name
-        return d.label
+            label = f"{name} ({model})" if model else name
+        else:
+            label = d.label
+        return label + " · Wi-Fi" if d.wireless else label
 
     def _on_devices(self, devices: list[adb.Device]) -> None:
         self._poll_error_shown = False
@@ -610,6 +618,7 @@ class MainWindow(QMainWindow):
         }
         previous = self.device()
         prev_serial = previous.serial if previous else None
+        prev_phone = previous.phone_id if previous else None
         self.devices = devices
 
         self.device_combo.blockSignals(True)
@@ -617,11 +626,16 @@ class MainWindow(QMainWindow):
         for d in devices:
             self.device_combo.addItem(self._label(d))
         if not devices:
-            self.device_combo.addItem("No phone found - plug it in and allow USB debugging")
+            self.device_combo.addItem(
+                "No phone found - plug it in and allow USB debugging, or connect over Wi-Fi"
+            )
         serials = [d.serial for d in devices]
         ready = [d for d in devices if d.ready]
+        same_phone = [d for d in ready if d.key == prev_phone]  # e.g. USB unplugged, Wi-Fi on
         if prev_serial in serials:
             self.device_combo.setCurrentIndex(serials.index(prev_serial))
+        elif same_phone:
+            self.device_combo.setCurrentIndex(serials.index(same_phone[0].serial))
         elif ready:
             self.device_combo.setCurrentIndex(serials.index(ready[0].serial))
         self.device_combo.blockSignals(False)
@@ -671,6 +685,13 @@ class MainWindow(QMainWindow):
                     self.device_combo.setItemText(i, self._label(d))
 
         self.runner.submit(lambda: adb.AdbDevice(serial).friendly_name(), done, lambda _: None)
+
+    def connect_wifi(self) -> None:
+        def connected(serial: str) -> None:
+            self.status("Connected over Wi-Fi.")
+            self._poll_devices()
+
+        WifiDialog(self, connected).exec()
 
     # ------------------------------------------------------------------ phone app
 
@@ -822,7 +843,7 @@ class MainWindow(QMainWindow):
             if not _message(self, "Restore", question, ask=True):
                 return
             self.status("Restoring…", 0)
-            undo = backup.RestoreUndo(dev.serial)  # filled as each change succeeds
+            undo = backup.RestoreUndo(dev.phone_id)  # filled as each change succeeds
 
             def remember_undo():
                 if not undo.is_empty():
@@ -849,7 +870,7 @@ class MainWindow(QMainWindow):
         dev, undo = self.device(), self.restore_undo
         if dev is None or undo is None or self.runner.busy:
             return
-        if dev.serial != undo.serial:
+        if dev.phone_id != undo.phone_id:
             _message(self, "Different phone", "That restore was made on a different phone.")
             return
         question = (

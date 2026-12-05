@@ -575,3 +575,65 @@ def test_backup_and_restore_buttons(window, monkeypatch, tmp_path):
     assert wait_until(lambda: undone and not window.runner.busy)
     assert undone[0].settings == {"ringtone": "content://old"}
     assert window.undo_restore_button.isHidden()
+
+
+# --------------------------------------------------------------------------- Wi-Fi
+
+
+def test_switching_from_usb_to_wifi_keeps_the_same_phone(window):
+    window.folder_panel("Ringtones").undo_phone = "FAKE1"
+    window._on_devices([adb.Device("192.168.1.20:41234", "device", "SM_X1", phone_id="FAKE1")])
+    dev = window.device()
+    assert dev.serial == "192.168.1.20:41234" and dev.phone_id == "FAKE1"
+    assert window.device_combo.currentText().endswith("· Wi-Fi")
+    # Undo and crash recovery follow the phone, not the connection.
+    assert dev.phone_id == window.folder_panel("Ringtones").undo_phone
+
+
+def test_wifi_dialog_pairs_and_reports_back(window, monkeypatch):
+    from soundmanager import wifi
+    from soundmanager.ui import wifi_dialog as wd
+
+    phone = wifi.WifiPhone("192.168.1.20", 37001, 41234)
+    monkeypatch.setattr(wifi, "find_phones", lambda: [phone])
+    calls, connected = [], []
+    monkeypatch.setattr(wifi, "connect_phone", lambda *a: calls.append(a) or "192.168.1.20:41234")
+    dialog = wd.WifiDialog(window, connected.append)
+    assert wait_until(lambda: dialog.phone_combo.count() == 2 and not dialog.runner.busy)
+    assert dialog.phone_combo.currentText() == "Phone at 192.168.1.20 (ready to pair)"
+    assert not dialog.address_edit.isVisible()
+
+    from PySide6.QtTest import QTest
+
+    QTest.keyClicks(dialog.code_edit, "12ab34")  # the field only takes digits
+    assert dialog.code_edit.text() == "1234"
+    dialog.connect_phone()  # too short: refused without calling adb
+    assert calls == [] and "6 digits" in dialog.status_label.text()
+
+    dialog.code_edit.setText("123456")
+    dialog.connect_phone()
+    assert wait_until(lambda: connected)
+    assert calls == [(phone, "", "123456")]
+    assert connected == ["192.168.1.20:41234"]
+    assert dialog.code_edit.text() == ""  # a pairing code is only good once
+
+
+def test_wifi_dialog_shows_errors(window, monkeypatch):
+    from soundmanager import wifi
+    from soundmanager.ui import wifi_dialog as wd
+
+    monkeypatch.setattr(wifi, "find_phones", lambda: [])
+
+    def fail(*a):
+        raise adb.AdbError("That address isn't on your local network.")
+
+    monkeypatch.setattr(wifi, "connect_phone", fail)
+    dialog = wd.WifiDialog(window, lambda s: None)
+    assert wait_until(lambda: not dialog.runner.busy)
+    assert "No phone found" in dialog.status_label.text()
+    assert dialog.phone_combo.currentText() == wd.TYPE_ADDRESS
+    dialog.address_edit.setText("8.8.8.8:5555")
+    dialog.connect_phone()
+    assert wait_until(lambda: "local network" in dialog.status_label.text())
+    assert dialog.connect_button.isEnabled()
+    dialog.reject()

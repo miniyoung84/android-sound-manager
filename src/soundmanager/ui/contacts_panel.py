@@ -38,7 +38,7 @@ class ContactsPanel(PhonePanel):
         self.labels: dict[str, str] = {}  # ringtone URI -> file name / title
         self.sounds: list[adb.RemoteFile] = []
         self.undo_changes: list[tuple[int, str | None]] = []  # (contact id, old ringtone)
-        self.undo_serial = ""
+        self.undo_phone = ""
         self._refresh_token = 0
 
         self.search = QLineEdit()
@@ -226,7 +226,7 @@ class ContactsPanel(PhonePanel):
 
         def remember_undo():
             if progress:
-                self.undo_changes, self.undo_serial = list(progress), dev.serial
+                self.undo_changes, self.undo_phone = list(progress), dev.phone_id
 
         def done(_):
             remember_undo()
@@ -248,7 +248,7 @@ class ContactsPanel(PhonePanel):
         dev = self.main.device()
         if not dev or not self.undo_changes:
             return
-        if dev.serial != self.undo_serial:
+        if dev.phone_id != self.undo_phone:
             message(self, "Different phone", "That change was made on a different phone.")
             return
         remaining = list(self.undo_changes)

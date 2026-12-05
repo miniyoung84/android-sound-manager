@@ -401,8 +401,8 @@ class EditorDialog(QDialog):
         dev = self.main.device()
         if self._loading or dev is None or not self.main.confirm_send_and_set(panel, keys, name):
             return
-        serial = dev.serial  # the phone the user confirmed for
-        self.save(after=lambda path: panel.send_and_set(path, keys, serial))
+        phone_id = dev.phone_id  # the phone the user confirmed for
+        self.save(after=lambda path: panel.send_and_set(path, keys, phone_id))
 
     def save(self, after: Callable[[Path], None] | None = None) -> None:
         if self._loading:

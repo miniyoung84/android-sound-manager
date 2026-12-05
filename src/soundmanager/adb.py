@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import os
 import posixpath
 import re
@@ -136,14 +137,26 @@ def unique_path(path: Path) -> Path:
 
 @dataclass(frozen=True)
 class Device:
-    serial: str
+    serial: str  # how adb reaches the phone: a USB serial, or "ip:port" over Wi-Fi
     state: str  # "device", "unauthorized", "offline", ...
     model: str = ""
     product: str = ""
+    phone_id: str = ""  # the phone's own serial number, the same over USB and Wi-Fi
 
     @property
     def ready(self) -> bool:
         return self.state == "device"
+
+    @property
+    def key(self) -> str:
+        """Identifies the phone itself, whichever way it is connected. Anything that must follow
+        the phone (undo, the crash-recovery journal) is keyed on this, never on `serial`: a
+        Wi-Fi connection's address changes every time wireless debugging is turned on."""
+        return self.phone_id or self.serial
+
+    @property
+    def wireless(self) -> bool:
+        return is_wireless_serial(self.serial)
 
     @property
     def label(self) -> str:
@@ -178,8 +191,10 @@ def _run(args: list[str], timeout: float = 60) -> str:
             stdin=subprocess.DEVNULL,
             creationflags=_NO_WINDOW,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise AdbError(f"adb timed out: {' '.join(args[:3])}") from exc
+    except subprocess.TimeoutExpired:
+        # Name only the adb command: arguments can be private (a pairing code, a serial).
+        what = args[2] if args[:1] == ["-s"] and len(args) > 2 else args[0] if args else ""
+        raise AdbError(f"adb timed out ({what}).") from None
     if proc.returncode != 0:
         # Never put a shell command's output into the error: errors are logged and shown, and
         # that output can be private (notification text, contact names).
@@ -215,8 +230,187 @@ def parse_devices(output: str) -> list[Device]:
     return devices
 
 
+def is_wireless_serial(serial: str) -> bool:
+    """True for adb's Wi-Fi connections: "192.168.1.5:41234", "[fe80::1]:41234", or the
+    "adb-<id>._adb-tls-connect._tcp" names adb uses when it connects by itself."""
+    return "._adb-tls-connect." in serial or re.fullmatch(r".+:\d{1,5}", serial) is not None
+
+
+_PHONE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_phone_ids: dict[str, str] = {}  # adb serial -> phone's own serial number (this run only)
+
+
+def _phone_id(serial: str) -> str:
+    """The phone's own serial number (`ro.serialno`), cached per connection. Falls back to the
+    adb serial if the phone doesn't say."""
+    if serial not in _phone_ids:
+        try:
+            value = AdbDevice(serial).getprop("ro.serialno")
+        except AdbError:
+            return serial  # try again on the next poll
+        _phone_ids[serial] = value if _PHONE_ID_RE.match(value) else serial
+    return _phone_ids[serial]
+
+
+def merge_transports(devices: list[Device]) -> list[Device]:
+    """Show a phone connected over both USB and Wi-Fi once, using the USB connection (faster,
+    and it keeps working if the Wi-Fi drops). Phones that aren't ready are always listed so their
+    state ("unauthorized", ...) can be explained."""
+    ordered = sorted(devices, key=lambda d: d.wireless)  # stable: USB entries first
+    seen: set[str] = set()
+    keep: set[int] = set()
+    for d in ordered:
+        if not d.ready or d.key not in seen:
+            keep.add(id(d))
+            if d.ready:
+                seen.add(d.key)
+    return [d for d in devices if id(d) in keep]
+
+
 def list_devices() -> list[Device]:
-    return parse_devices(_run(["devices", "-l"], timeout=15))
+    found = parse_devices(_run(["devices", "-l"], timeout=15))
+    for stale in set(_phone_ids) - {d.serial for d in found}:
+        del _phone_ids[stale]  # an address can be reused by another phone later
+    found = [
+        Device(d.serial, d.state, d.model, d.product, _phone_id(d.serial)) if d.ready else d
+        for d in found
+    ]
+    return merge_transports(found)
+
+
+# --------------------------------------------------------------------------- Wi-Fi debugging
+
+_SERVICE_RE = re.compile(r"^(\S+)\s+(_adb-tls-(?:pairing|connect)\._tcp)\.?\s+(\S+)\s*$")
+
+
+@dataclass(frozen=True)
+class WifiService:
+    kind: str  # "pairing" (the phone's "Pair with code" screen is open) or "connect"
+    host: str
+    port: int
+
+    @property
+    def address(self) -> str:
+        return format_address(self.host, self.port)
+
+
+def format_address(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+# Home/office network ranges (RFC 1918, link-local, IPv6 unique-local). Python's is_private
+# also covers documentation and other special ranges, so the list is spelled out.
+_LOCAL_NETWORKS = [
+    ipaddress.ip_network(n)
+    for n in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "fc00::/7",
+        "fe80::/10",
+    )
+]
+
+
+def parse_address(text: str) -> tuple[str, int]:
+    """Check an "ip:port" the user typed (or a phone advertised on the network).
+
+    Only local-network IP addresses are accepted: wireless debugging is for a phone on the same
+    Wi-Fi, and refusing anything else means a typo can't send a pairing code somewhere else.
+    """
+    text = text.strip()
+    m = re.fullmatch(r"\[([0-9A-Za-z:.%_-]+)\]:(\d{1,5})", text) or re.fullmatch(
+        r"([0-9.]+):(\d{1,5})", text
+    )
+    if not m:
+        raise AdbError("Enter the address as shown on the phone, like 192.168.1.20:37099.")
+    host, port = m.group(1), int(m.group(2))
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        raise AdbError(f"{host} isn't an IP address.") from None
+    if not any(ip in net for net in _LOCAL_NETWORKS if net.version == ip.version):
+        raise AdbError("That address isn't on your local network.")
+    if not 1 <= port <= 65535:
+        raise AdbError("The port (the number after the colon) must be 1 to 65535.")
+    return host, port
+
+
+def parse_mdns_services(output: str) -> list[WifiService]:
+    """Phones offering wireless debugging, from `adb mdns services`.
+
+    Anyone on the network can advertise these, so only the address is used, and only after the
+    same checks as a typed address. (The service name includes the phone's serial number, so it
+    is never shown or logged.)
+    """
+    found = []
+    for line in output.splitlines():
+        m = _SERVICE_RE.match(line.strip())
+        if not m:
+            continue
+        try:
+            host, port = parse_address(m.group(3))
+        except AdbError:
+            continue
+        kind = "pairing" if "pairing" in m.group(2) else "connect"
+        service = WifiService(kind, host, port)
+        if service not in found:
+            found.append(service)
+    return found
+
+
+def wifi_services() -> list[WifiService]:
+    return parse_mdns_services(_run(["mdns", "services"], timeout=15))
+
+
+def pair(address: str, code: str) -> None:
+    """Pair this PC with a phone whose "Pair device with pairing code" screen is open."""
+    host, port = parse_address(address)
+    code = code.strip().replace(" ", "")
+    if not re.fullmatch(r"\d{6}", code):
+        raise AdbError("The pairing code is the 6 digits shown on the phone.")
+    try:
+        out = _run(["pair", format_address(host, port), code], timeout=30)
+    except AdbError as exc:
+        # adb on Windows can print "protocol fault" after pairing worked; the caller checks by
+        # connecting, so only report errors that clearly mean the pairing failed.
+        if "protocol fault" in str(exc).lower():
+            return
+        raise AdbError(_pair_error(str(exc))) from None
+    if "successfully paired" not in out.lower() and "protocol fault" not in out.lower():
+        raise AdbError(_pair_error(out))
+
+
+def _pair_error(text: str) -> str:
+    low = text.lower()
+    if "wrong password" in low or "authentication" in low:
+        return "The phone rejected the pairing code. Check it and try again."
+    if "refused" in low or "unreachable" in low or "timed out" in low or "no route" in low:
+        return (
+            "Couldn't reach the phone. Make sure the pairing screen is still open and both "
+            "are on the same Wi-Fi."
+        )
+    return "Pairing didn't work. Open a new pairing code on the phone and try again."
+
+
+def connect(address: str) -> str:
+    """Connect to a paired phone. Returns the adb serial of the connection."""
+    host, port = parse_address(address)
+    target = format_address(host, port)
+    out = _run(["connect", target], timeout=30).strip().lower()
+    if not (out.startswith("connected to") or out.startswith("already connected")):
+        raise AdbError(
+            "Couldn't connect. Check that Wireless debugging is on and this PC is paired "
+            "(the address is on the Wireless debugging screen, not the pairing pop-up)."
+        )
+    return target
+
+
+def disconnect(serial: str) -> None:
+    if not is_wireless_serial(serial):
+        raise AdbError("Only Wi-Fi connections can be disconnected here.")
+    _run(["disconnect", serial], timeout=15)
 
 
 def parse_stat_listing(output: str) -> list[RemoteFile]:
@@ -235,8 +429,10 @@ def parse_stat_listing(output: str) -> list[RemoteFile]:
 class AdbDevice:
     """Commands targeted at one device serial."""
 
-    def __init__(self, serial: str):
+    def __init__(self, serial: str, phone_id: str | None = None):
         self.serial = serial
+        # The phone itself (see Device.key): use this, not `serial`, to recognize the same phone.
+        self.phone_id = phone_id or serial
 
     def _adb(self, *args: str, timeout: float = 60) -> str:
         return _run(["-s", self.serial, *args], timeout=timeout)

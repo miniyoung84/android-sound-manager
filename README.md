@@ -17,6 +17,7 @@ USB-connected Android phone, from both the desktop and the phone.
 | | Feature | Where |
 |---|---|---|
 | ✅ | Detect the phone over USB (ADB) | Desktop |
+| ✅ | Connect over Wi-Fi instead (wireless debugging: pair once with a code, then everything works without the cable) | Desktop |
 | ✅ | Browse, upload, download, and delete files in `Ringtones/`, `Notifications/`, `Alarms/` | Desktop |
 | ✅ | Extract audio from video files, keeping the original quality when possible | Desktop |
 | ✅ | Download audio from YouTube and other video sites (progress, cancel, size/length limits) | Desktop |
@@ -66,6 +67,13 @@ select it with one tap.
   permissions or downgrades; if the phone's copy was signed elsewhere you're asked before it is
   uninstalled. Only the optimised, non-debuggable release build is signed with the permanent
   key; debug builds keep the usual per-computer debug key.
+- **Wi-Fi:** uses Android's own wireless debugging, which is encrypted and only accepts PCs
+  paired with the one-time code shown on the phone. Addresses are accepted only on the local
+  network (typed or discovered), pairing codes are never logged or shown in errors, and the
+  phone's serial number (part of its network name) is never displayed. Undo and the
+  disconnect journal follow the phone itself, so switching between USB and Wi-Fi, or Wi-Fi
+  dropping mid-change, is handled the same way as pulling the cable. Use it on a network you
+  trust, and turn Wireless debugging off when you're done.
 - **Shared files (phone app):** only content links the sending app actually granted access to,
   never `file://` links or this app's own providers; unedited copies are checked again before
   they're saved.
@@ -144,7 +152,7 @@ Roughly in build order. Check items off as they land.
       same or a new phone (contacts matched by name, nothing replaced, safe to re-run, Undo)
 - [x] Permanent signing key for the phone app, kept outside the repo
       (`scripts\make_signing_key.ps1`); the desktop installs the optimised release build
-- [ ] Wireless ADB pairing as an alternative to USB
+- [x] Wireless ADB pairing as an alternative to USB
 
 ### Later / maybe
 - [ ] Share a YouTube link to the phone app to queue it; the desktop downloads it and sends it
@@ -182,6 +190,12 @@ updates the file in place), download Platform-Tools from the link above and unzi
    off its **Block commands by USB cable** option. Otherwise ADB is silently blocked.
 4. Connect the USB cable, unlock the phone, and tap **Allow** on the *Allow USB debugging?*
    prompt (tick *Always allow from this computer*).
+
+**Over Wi-Fi instead (Android 11+, optional):** on the phone open **Developer options →
+Wireless debugging**, turn it on, and tap **Pair device with pairing code**. In the desktop app
+click **Wi-Fi…**, type the 6-digit code, and press **Connect**. Pairing is needed once per PC;
+after that, turn Wireless debugging on and press **Connect** with the code left empty. If the
+phone and PC are both connected by cable and Wi-Fi, the app uses the cable.
 
 ## Getting started
 

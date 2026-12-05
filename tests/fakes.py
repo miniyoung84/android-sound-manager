@@ -20,6 +20,10 @@ class FakePhone:
     serial = "FAKE1"
     rescan = AdbDevice.rescan  # real method, running against this fake shell
 
+    @property
+    def phone_id(self) -> str:  # a USB phone: its adb serial is its own serial number
+        return self.serial
+
     def __init__(self, settings=None, media=None, samsung=True, contacts=None, internal=None):
         self.settings = dict(settings or {})
         self.media = list(media or [])  # external MediaItem list

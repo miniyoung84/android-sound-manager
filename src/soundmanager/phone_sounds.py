@@ -205,7 +205,7 @@ def _apply_journaled(dev: AdbDevice, new: Snapshot, journal: Journal | None) -> 
         recover_pending(dev, journal)  # never stack a new change on an unresolved one
     old = _read(dev, new)
     if journal is not None:
-        journal.save(dev.serial, {"kind": "settings", "old": old, "new": new})
+        journal.save(dev.phone_id, {"kind": "settings", "old": old, "new": new})
     try:
         _apply(dev, new)
         if _read(dev, new) != new:
@@ -214,10 +214,10 @@ def _apply_journaled(dev: AdbDevice, new: Snapshot, journal: Journal | None) -> 
         with contextlib.suppress(AdbError):  # roll back now if the phone is still there
             _apply(dev, old)
             if _read(dev, old) == old and journal is not None:
-                journal.clear(dev.serial)
+                journal.clear(dev.phone_id)
         raise
     if journal is not None:
-        journal.clear(dev.serial)
+        journal.clear(dev.phone_id)
     return old
 
 
@@ -246,7 +246,7 @@ def repair_titles(dev: AdbDevice) -> int:
 
 def recover_pending(dev: AdbDevice, journal: Journal) -> str | None:
     """Resolve a change that a disconnect interrupted. Returns a message if anything was fixed."""
-    entry = journal.load(dev.serial)
+    entry = journal.load(dev.phone_id)
     if not entry or entry.get("kind") != "settings":
         return None
     old, new = entry.get("old") or {}, entry.get("new") or {}
@@ -254,14 +254,14 @@ def recover_pending(dev: AdbDevice, journal: Journal) -> str | None:
         _check_snapshot_keys(old)
         _check_snapshot_keys(new)
     except AdbError:
-        journal.clear(dev.serial)  # tampered or corrupt entry: refuse to act on it
+        journal.clear(dev.phone_id)  # tampered or corrupt entry: refuse to act on it
         return None
     current = _read(dev, new)
     if current in (new, old):  # finished, or never started: nothing to repair
-        journal.clear(dev.serial)
+        journal.clear(dev.phone_id)
         return None
     _apply(dev, old)
-    journal.clear(dev.serial)
+    journal.clear(dev.phone_id)
     return "A sound change interrupted by a disconnect was rolled back."
 
 

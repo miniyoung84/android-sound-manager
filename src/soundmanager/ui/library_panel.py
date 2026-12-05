@@ -326,7 +326,7 @@ class LibraryPanel(QWidget):
             return
         item, dev = selected[0], self.main.device()
         if dev is not None and self.main.confirm_send_and_set(panel, keys, item.name):
-            panel.send_and_set(item.path, keys, dev.serial)
+            panel.send_and_set(item.path, keys, dev.phone_id)
 
     def send_to(self, folder: str) -> None:
         selected = self._selected()
