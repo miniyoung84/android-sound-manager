@@ -1,7 +1,7 @@
 """Tests for phone_sounds using an in-memory fake phone (never touches a real device)."""
 
 import pytest
-from fakes import TONE, FakePhone
+from fakes import OTHER, TONE, FakePhone
 
 from soundmanager import phone_sounds as ps
 from soundmanager.adb import AdbError, is_in_sound_folder
@@ -220,3 +220,111 @@ def test_repair_titles_rescans_only_stale_visible_sounds():
     phone = FakePhone(media=[stale, hidden, fine, TONE])
     assert ps.repair_titles(phone) == 1
     assert phone.rescanned == ["file:///storage/emulated/0/Notifications/chime.m4a"]
+
+
+def test_user_changing_the_sound_after_an_interrupted_change_is_kept(journal):
+    phone = FakePhone(settings={"ringtone": "content://old"}, media=[TONE, OTHER])
+    phone.disconnect_after_writes = 1  # half-applied: only the main key landed
+    with pytest.raises(AdbError):
+        ps.set_default(phone, "ringtone", "/sdcard/Ringtones/My Tone, v2.mp3", journal)
+    assert journal.load(phone.serial)["time"] > 0  # entries are timestamped
+
+    # Before reconnecting to the PC, the user picks another ringtone on the phone itself.
+    phone.reconnect()
+    picked = "content://0@media/external/audio/media/43?title=Second"
+    phone.settings["ringtone"] = picked
+    phone.settings["ringtone_CONSTANT_PATH"] = ps.build_constant_path(OTHER.path)
+
+    assert ps.recover_pending(phone, journal) is None
+    assert phone.settings["ringtone"] == picked  # their choice is kept
+    assert phone.settings["ringtone_CONSTANT_PATH"] == ps.build_constant_path(OTHER.path)
+    assert journal.load(phone.serial) is None
+
+
+def test_stale_journal_entry_is_dropped_without_touching_the_phone(journal):
+    phone = FakePhone(settings={"ringtone": "content://old"}, media=[TONE])
+    phone.disconnect_after_writes = 1
+    with pytest.raises(AdbError):
+        ps.set_default(phone, "ringtone", "/sdcard/Ringtones/My Tone, v2.mp3", journal)
+    phone.reconnect()
+    half = samsung_keys(phone)
+    entry = journal.load(phone.serial)
+    entry["time"] -= 2 * ps.JOURNAL_MAX_AGE  # two days ago
+    journal.save(phone.serial, entry)
+
+    assert ps.recover_pending(phone, journal) is None
+    assert samsung_keys(phone) == half
+    assert journal.load(phone.serial) is None
+
+
+def test_journal_entry_without_a_timestamp_is_still_repaired_safely(journal):
+    phone = FakePhone(settings={"ringtone": "content://old"}, media=[TONE])
+    before = samsung_keys(phone)
+    phone.disconnect_after_writes = 1
+    with pytest.raises(AdbError):
+        ps.set_default(phone, "ringtone", "/sdcard/Ringtones/My Tone, v2.mp3", journal)
+    phone.reconnect()
+    entry = journal.load(phone.serial)
+    del entry["time"]  # written by an older version
+    journal.save(phone.serial, entry)
+    assert "rolled back" in ps.recover_pending(phone, journal)
+    assert samsung_keys(phone) == before
+
+
+def test_repair_before_a_new_change_is_reported(journal):
+    phone = FakePhone(settings={"ringtone": "content://old"}, media=[TONE, OTHER])
+    phone.disconnect_after_writes = 1
+    with pytest.raises(AdbError):
+        ps.set_default(phone, "ringtone", "/sdcard/Ringtones/My Tone, v2.mp3", journal)
+    phone.reconnect()
+    assert journal.take_notes() == []
+    ps.set_default(phone, "ringtone", "/sdcard/Ringtones/second.ogg", journal)
+    assert ["rolled back" in n for n in journal.take_notes()] == [True]
+    assert journal.take_notes() == []  # each note is shown once
+    assert phone.settings["ringtone"].startswith("content://0@media/external/audio/media/43?")
+
+
+def test_get_default_trusts_the_media_id_over_a_stale_samsung_path():
+    # An app changed the main key only; *_CONSTANT_PATH still names the previous file.
+    phone = FakePhone(
+        settings={
+            "notification_sound": "content://0@media/external/audio/media/43",
+            "notification_sound_CONSTANT_PATH": ps.build_constant_path(TONE.path),
+        },
+        media=[TONE, OTHER],
+    )
+    d = ps.get_default(phone, "notification_sound")
+    assert (d.path, d.title) == (OTHER.path, OTHER.title)
+
+    # The same with the primary-volume form of the URI and a title in it.
+    phone.settings["notification_sound"] = (
+        "content://media/external_primary/audio/media/43?title=Shown%20title"
+    )
+    d = ps.get_default(phone, "notification_sound")
+    assert (d.path, d.title) == (OTHER.path, "Shown title")
+
+
+def test_get_default_falls_back_to_the_samsung_path_if_the_id_is_gone():
+    phone = FakePhone(
+        settings={
+            "ringtone": "content://0@media/external/audio/media/999",
+            "ringtone_CONSTANT_PATH": ps.build_constant_path(TONE.path),
+        },
+        media=[TONE],
+    )
+    d = ps.get_default(phone, "ringtone")
+    assert d.path == TONE.path and d.title == "My Tone, v2.mp3"
+
+
+def test_get_default_built_in_sound_ignores_a_leftover_path():
+    bell = ps.MediaItem(7, "Bell", "/system/media/audio/ringtones/Bell.ogg")
+    phone = FakePhone(
+        settings={
+            "ringtone": "content://media/internal/audio/media/7",
+            "ringtone_CONSTANT_PATH": ps.build_constant_path(TONE.path),
+        },
+        media=[TONE],
+        internal=[bell],
+    )
+    d = ps.get_default(phone, "ringtone")
+    assert d.path is None and d.title == "Bell"

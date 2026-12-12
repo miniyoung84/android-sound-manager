@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import logging.handlers
 import os
 import sys
 import traceback
@@ -17,15 +18,37 @@ LOG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AndroidSoundManag
 log = logging.getLogger("soundmanager")
 
 
+LOG_BYTES = 1024 * 1024  # app.log is rotated at this size...
+LOG_BACKUPS = 3  # ...keeping app.log.1 to app.log.3
+
+
 def _setup_logging() -> Path:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_file = LOG_DIR / "app.log"
+    handler = logging.handlers.RotatingFileHandler(
+        log_file, maxBytes=LOG_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8"
+    )
     logging.basicConfig(
-        filename=log_file,
+        handlers=[handler],
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     return log_file
+
+
+def single_instance_lock(path: Path):
+    """Take the lock that keeps a second copy of the app from running; None if one already is.
+
+    Two copies would share the disconnect journal, and one's cleanup on reconnect could remove
+    the other's upload in progress. The returned QLockFile must be kept until the app exits. A
+    lock left behind by a crash is noticed (its process is gone) and taken over.
+    """
+    from PySide6.QtCore import QLockFile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(path))
+    lock.setStaleLockTime(0)  # stale only when its process is gone, never because it's old
+    return lock if lock.tryLock(0) else None
 
 
 def _set_windows_app_id() -> None:
@@ -60,10 +83,22 @@ def main() -> int:
 
     sys.excepthook = excepthook
 
+    lock = single_instance_lock(LOG_DIR / "app.lock")
+    if lock is None:
+        QMessageBox.information(
+            None,
+            "Sound Manager",
+            "Sound Manager is already open. Switch to it from the taskbar.",
+        )
+        return 1
+
     log.info("Starting Android Sound Manager")
     window = MainWindow()
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        lock.unlock()
 
 
 if __name__ == "__main__":

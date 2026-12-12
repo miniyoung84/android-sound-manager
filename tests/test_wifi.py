@@ -12,12 +12,14 @@ def adb_calls(monkeypatch):
     """Record adb invocations and answer them like a phone that accepts code 123456."""
     calls = []
 
-    def fake_run(args, timeout=60):
+    def fake_run(args, timeout=60, input=None):
         calls.append(args)
         if args[0] == "pair":
-            if args[2] != "123456":
+            # The code is typed into adb's prompt, never put on its command line.
+            assert len(args) == 2 and timeout
+            if input != "123456\n":
                 raise AdbError("Failed: Wrong password or connection was dropped.")
-            return "Successfully paired to 192.168.1.20:37001 [guid=adb-XYZ]\n"
+            return "Enter pairing code: Successfully paired to 192.168.1.20:37001 [guid=adb-XYZ]\n"
         if args[0] == "connect":
             return f"connected to {args[1]}\n"
         raise AssertionError(args)
@@ -115,7 +117,7 @@ def test_pair_then_connect_a_discovered_phone(adb_calls):
     serial = wifi.connect_phone(phone, code="123456", sleep=lambda s: None)
     assert serial == "192.168.1.20:41234"
     assert adb_calls == [
-        ["pair", "192.168.1.20:37001", "123456"],
+        ["pair", "192.168.1.20:37001"],
         ["connect", "192.168.1.20:41234"],
     ]
 
@@ -138,7 +140,7 @@ def test_bad_code_is_refused_before_calling_adb(adb_calls, code):
 
 def test_protocol_fault_after_pairing_is_not_an_error(monkeypatch):
     # adb on Windows sometimes reports this although the pairing worked; connecting decides.
-    def fake_run(args, timeout=60):
+    def fake_run(args, timeout=60, input=None):
         raise AdbError("error: protocol fault (couldn't read status message): No error")
 
     monkeypatch.setattr(adb, "_run", fake_run)
@@ -245,3 +247,21 @@ def test_odd_serial_number_falls_back_to_adb_serial(monkeypatch):
     monkeypatch.setattr(adb, "_phone_ids", {})
     monkeypatch.setattr(adb, "_run", lambda args, timeout=60: "bad id; with spaces\n")
     assert adb._phone_id("192.168.1.20:41234") == "192.168.1.20:41234"
+
+
+def test_pairing_code_goes_to_adbs_prompt_not_its_command_line(monkeypatch):
+    import subprocess
+
+    seen = {}
+
+    def fake_subprocess_run(cmd, **kw):
+        seen.update(cmd=cmd, **kw)
+        out = "Enter pairing code: Successfully paired to 192.168.1.20:37001\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(adb, "find_tool", lambda name: "adb")
+    monkeypatch.setattr(adb.subprocess, "run", fake_subprocess_run)
+    adb.pair("192.168.1.20:37001", "123456")
+    assert seen["cmd"] == ["adb", "pair", "192.168.1.20:37001"]  # other programs can see this
+    assert seen["input"] == "123456\n" and "stdin" not in seen
+    assert seen["timeout"] == 30

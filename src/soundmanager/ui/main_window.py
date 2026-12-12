@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox,
@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import adb, backup, companion, library, phone_sounds
+from .. import adb, backup, companion, library, phone_sounds, sound_links
 from ..journal import Journal
 from ..tools import tool_status
 from .app_sounds_panel import AppSoundsPanel
@@ -63,6 +63,33 @@ _message = message
 
 def _slot_label(key: str, keys: list[str]) -> str:
     return "Default" if len(keys) == 1 else f"SIM {keys.index(key) + 1}"
+
+
+def _documents_dir() -> Path:
+    """The user's real Documents folder (Windows may have moved it, e.g. into OneDrive)."""
+    path = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    return Path(path) if path else Path.home() / "Documents"
+
+
+def _links_or_nothing(dev: adb.AdbDevice, paths: list[str]) -> dict[str, sound_links.SoundLinks]:
+    """sound_links.find_links, but a failed lookup (other than a disconnect) only means the
+    user isn't told what uses the files; it doesn't stop the delete or upload."""
+    try:
+        return sound_links.find_links(dev, paths) if paths else {}
+    except adb.AdbError as exc:
+        if adb.is_disconnect_error(exc):
+            raise
+        return {}
+
+
+def _lost_links_text(lost: list[tuple[str, sound_links.SoundLinks]]) -> str:
+    """Explain which defaults/contacts couldn't be moved to a replaced sound."""
+    lines = [f"  {adb.display_name(name)}: {links.describe()}" for name, links in lost]
+    return (
+        "These may not have been moved to the new version of the sound (the phone disconnected "
+        "or hadn't finished cataloguing it). Any that weren't now use the phone's default "
+        "sound; set them again to fix that:\n\n" + "\n".join(lines)
+    )
 
 
 # --------------------------------------------------------------------------- widgets
@@ -405,20 +432,54 @@ class FolderPanel(PhonePanel):
             if not _message(self, "Replace files?", text, ask=True):
                 return
 
+        # The files about to be replaced. A replaced file is a new file to Android, so default
+        # sounds and contacts using the old one are moved over to it afterwards.
+        replacing = {
+            i: f.path
+            for i, (p, d) in enumerate(targets)
+            for f in self.all_files
+            if adb.name_key(f.directory) == adb.name_key(d)
+            and adb.name_key(f.name) == adb.name_key(p.name)
+        }
         uploaded: list[str] = []
+        moved: list[str] = []
+        lost: list[tuple[str, sound_links.SoundLinks]] = []
+        journal = self.main.journal
 
         def work():
-            for p, remote_dir in targets:
-                dev.push(p, remote_dir)
+            links = _links_or_nothing(dev, list(replacing.values()))
+            for i, (p, remote_dir) in enumerate(targets):
+                remote = dev.push(p, remote_dir)
                 uploaded.append(p.name)
+                old = links.get(replacing.get(i, ""))
+                if not old:
+                    continue
+                try:
+                    result = sound_links.relink(dev, old, remote, journal)
+                except adb.AdbError as exc:
+                    result = getattr(exc, "relinked", None)
+                    if result is not None and result.lost:
+                        lost.append((p.name, result.lost))
+                    if adb.is_disconnect_error(exc):
+                        raise
+                    continue
+                moved.extend(f"{p.name}: {m}" for m in result.moved)
+
+        def report_links():
+            if lost:
+                _message(self, "Upload", _lost_links_text(lost))
+            elif moved:
+                self.main.status("Moved to the new version: " + "; ".join(moved) + ".", 15000)
 
         def done(_):
             self.main.status(f"Uploaded {len(uploaded)} file(s).")
+            report_links()
             self.refresh()
 
-        def failed(_exc):
+        def failed(_exc):  # (the error itself is shown by run())
             if uploaded:
                 self.main.status(f"Uploaded {len(uploaded)} of {len(local)} file(s).", 0)
+            report_links()
 
         self.run(work, done, failed)
 
@@ -440,10 +501,29 @@ class FolderPanel(PhonePanel):
         selected = self._selected()
         if not dev or not selected:
             return
-        names = "\n".join(f"{f.subfolder}/{f.name}" if f.subfolder else f.name for f in selected)
-        if not _message(self, "Delete from phone", f"Delete from the phone?\n\n{names}", ask=True):
-            return
-        self.run(lambda: [dev.delete(f.path) for f in selected], lambda _: self.refresh())
+        names = "\n".join(
+            adb.display_name(f"{f.subfolder}/{f.name}" if f.subfolder else f.name) for f in selected
+        )
+
+        def confirm(links: dict[str, sound_links.SoundLinks]) -> None:
+            # Deleting retires the file's MediaStore entry: whatever uses it falls back to the
+            # phone's default sound. Say so before asking.
+            used = [
+                f"“{adb.display_name(f.name)}” is {links[f.path].describe()}."
+                for f in selected
+                if links.get(f.path)
+            ]
+            text = f"Delete from the phone?\n\n{names}"
+            if used:
+                text += "\n\n" + "\n".join(used)
+                text += "\nThey'll go back to the phone's default sound."
+            if not _message(self, "Delete from phone", text, ask=True):
+                return
+            if self.main.device() is None or self.main.device().phone_id != dev.phone_id:
+                return  # a different phone by now
+            self.run(lambda: [dev.delete(f.path) for f in selected], lambda _: self.refresh())
+
+        self.run(lambda: _links_or_nothing(dev, [f.path for f in selected]), confirm)
 
 
 # --------------------------------------------------------------------------- main window
@@ -554,6 +634,10 @@ class MainWindow(QMainWindow):
     def _update_busy(self, _=None) -> None:
         self.busy_label.setVisible(self.runner.busy or self.media_runner.busy)
         self._update_top_buttons()
+        if not self.runner.busy and (notes := self.journal.take_notes()):
+            # A repair made in the middle of another change (see phone_sounds): tell the user
+            # once the task's own result has been shown.
+            QTimer.singleShot(0, lambda: _message(self, "Repaired", "\n\n".join(notes)))
 
     def _update_top_buttons(self) -> None:
         dev = self.device()
@@ -698,8 +782,9 @@ class MainWindow(QMainWindow):
             self.statusBar().clearMessage()
 
         # Repair anything a previous disconnect interrupted before showing fresh data.
-        for serial in newly_ready:
-            self._run_maintenance(serial)
+        for d in devices:
+            if d.serial in newly_ready:
+                self._run_maintenance(d)
         current = self.device()
         if (current.serial if current else None) != prev_serial:
             self.refresh_panels()
@@ -709,8 +794,9 @@ class MainWindow(QMainWindow):
                 self._fetch_name(d.serial)
         self._update_top_buttons()
 
-    def _run_maintenance(self, serial: str) -> None:
-        dev, journal = adb.AdbDevice(serial), self.journal
+    def _run_maintenance(self, device: adb.Device) -> None:
+        # The journal is keyed on the phone itself (Device.key), not on how it's connected.
+        dev, journal = adb.AdbDevice(device.serial, device.key), self.journal
 
         def work():
             dev.cleanup_partial_uploads()
@@ -837,7 +923,7 @@ class MainWindow(QMainWindow):
         dev = self.device()
         if dev is None or self.runner.busy:
             return
-        start = Path.home() / "Documents" / backup.default_backup_name()
+        start = _documents_dir() / backup.default_backup_name()
         path, _ = QFileDialog.getSaveFileName(
             self, "Back up phone sounds", str(start), "Sound Manager backup (*.zip)"
         )
@@ -857,6 +943,11 @@ class MainWindow(QMainWindow):
                 "The file includes the names of contacts that have their own ringtone (never "
                 "phone numbers), so keep it somewhere private."
             )
+            if skipped := summary.skipped_files:
+                shown = [f"  {name}: {why}" for name, why in skipped[:15]]
+                if len(skipped) > 15:
+                    shown.append(f"  …and {len(skipped) - 15} more")
+                text += f"\n\n{len(skipped)} sound(s) couldn't be backed up:\n" + "\n".join(shown)
             if summary.skipped_defaults or summary.skipped_contacts:
                 text += (
                     "\n\nSettings that use the phone's built-in sounds or files outside the "
@@ -871,7 +962,7 @@ class MainWindow(QMainWindow):
         if dev is None or self.runner.busy:
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Restore a backup", str(Path.home() / "Documents"), "Sound Manager backup (*.zip)"
+            self, "Restore a backup", str(_documents_dir()), "Sound Manager backup (*.zip)"
         )
         if not path:
             return

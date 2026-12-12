@@ -50,7 +50,15 @@ select it with one tap.
   size checks out, so pulling the cable never leaves a broken or half-replaced sound. Downloads
   land as `.part` files first. Multi-setting changes (default sounds) are written in one command
   and journaled on the PC; if a disconnect interrupts one, it is rolled back when the phone
-  reconnects. Contact ringtone changes are single atomic writes.
+  reconnects, but only if it is genuinely half-written (a sound picked on the phone meanwhile
+  is kept, and entries older than a day are dropped). Contact ringtone changes are single
+  atomic writes. Only one copy of the app runs at a time, so two can't trip over each other's
+  uploads or journal.
+- **Replacing and deleting sounds:** Android gives a replaced file a new identity, and
+  settings and contacts point at that identity. So deleting a sound first says which default
+  sounds and contacts use it (they go back to the phone's default), and replacing one moves
+  them over to the new file afterwards. If the phone drops midway, you're told which may now
+  use the phone's default sound.
 - **Scope:** the app only writes to the phone's three sound folders (and plain, visible
   subfolders of them, at most 3 levels deep), the sound settings, and
   contacts' ringtone field. Everything sent to the phone is validated and shell-quoted.
@@ -64,15 +72,19 @@ select it with one tap.
 - **Backups:** restoring treats the file as untrusted. Names, folders, sizes, and setting keys
   are checked; sounds only go into the three sound folders and never replace a different file
   with the same name; nothing changes until you've seen the plan and agreed. Every step is safe
-  to repeat, so a restore cut short by a disconnect can simply be run again.
+  to repeat, so a restore cut short by a disconnect can simply be run again. Sounds a backup
+  can't hold (names ending in a dot or with hidden text-direction characters, files over
+  200 MB, more than 3 folders deep) are listed by name when it finishes, never silently left
+  out.
 - **Phone app installs:** `adb install -r` with the APK built from this repo. It never grants
   permissions or downgrades; if the phone's copy was signed elsewhere you're asked before it is
   uninstalled. Only the optimised, non-debuggable release build is signed with the permanent
   key; debug builds keep the usual per-computer debug key.
 - **Wi-Fi:** uses Android's own wireless debugging, which is encrypted and only accepts PCs
   paired with the one-time code shown on the phone. Addresses are accepted only on the local
-  network (typed or discovered), pairing codes are never logged or shown in errors, and the
-  phone's serial number (part of its network name) is never displayed. Undo and the
+  network (typed or discovered), pairing codes are never logged, shown in errors, or put on
+  a command line other programs could read (adb gets them on its input), and the phone's
+  serial number (its USB name, and part of its network name) is never displayed. Undo and the
   disconnect journal follow the phone itself, so switching between USB and Wi-Fi, or Wi-Fi
   dropping mid-change, is handled the same way as pulling the cable. Use it on a network you
   trust, and turn Wireless debugging off when you're done.
@@ -223,7 +235,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_shortcuts.ps1 -Remove  
 The shortcuts open the app without a console window, straight from this repo's `.venv`, so code
 changes apply the next time you open it. To pin it, open it from the Start Menu and choose
 **Pin to taskbar** from its taskbar icon. Errors are logged to
-`%LOCALAPPDATA%\AndroidSoundManager\app.log`.
+`%LOCALAPPDATA%\AndroidSoundManager\app.log` (kept under 1 MB, plus the 3 previous logs).
 
 Any external tool can be pointed at a specific executable with an environment variable, for
 example `SOUNDMANAGER_ADB`, `SOUNDMANAGER_FFMPEG`, `SOUNDMANAGER_FFPROBE`, or `SOUNDMANAGER_NODE`.
@@ -248,6 +260,7 @@ src/soundmanager/
   adb.py          Device discovery and file transfer over ADB
   phone_sounds.py Read and set default ringtone / notification / alarm sounds
   phone_contacts.py  Read and set per-contact ringtones
+  sound_links.py  What uses a sound file; keeps it working when the file is replaced
   backup.py       Back up and restore the phone's sounds and sound settings
   companion.py    Build and install the phone app from android/
   journal.py      Write-ahead journal that repairs changes interrupted by a disconnect

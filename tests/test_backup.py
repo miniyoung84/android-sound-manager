@@ -41,6 +41,16 @@ class PhoneWithFiles(FakePhone):
         ]
         return sorted(files, key=lambda f: (f.subfolder.lower(), f.name.lower()))
 
+    def list_all(self, remote_dir):
+        if not self.connected:
+            raise self._gone()
+        return [  # like the real phone: everything visible, however deep
+            adb.RemoteFile(p, len(b), 0)
+            for p, b in self.files.items()
+            if p.startswith(remote_dir + "/")
+            and not any(part.startswith(".") for part in p[len(remote_dir) + 1 :].split("/"))
+        ]
+
     def pull(self, remote, local_dir: Path) -> Path:
         if not self.connected:
             raise self._gone()
@@ -391,3 +401,40 @@ def test_not_a_backup(tmp_path):
         zf.writestr("other.txt", "hi")
     with backup.open_backup(empty) as zf, pytest.raises(backup.BackupError):
         backup.read_manifest(zf)
+
+
+def test_backup_reports_every_sound_it_leaves_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, "MAX_FILE_BYTES", 100)
+    family = "family 👨\u200d👩\u200d👧 soft\u00adhyphen.mp3"  # invisible joiners are fine
+    phone = PhoneWithFiles(
+        {
+            "/sdcard/Ringtones/fine.mp3": b"f" * 10,
+            f"/sdcard/Ringtones/{family}": b"g" * 10,
+            "/sdcard/Ringtones/ends with dot.": b"x",
+            "/sdcard/Ringtones/tone\u202e3pm.mp3": b"x",  # disguised by a direction control
+            "/sdcard/Notifications/huge.ogg": b"h" * 101,
+            "/sdcard/Alarms/A/B/C/D/deep.ogg": b"x",
+            "/sdcard/Alarms/bad. /x.ogg": b"x",
+            "/sdcard/Alarms/.thumbnails/x.ogg": b"x",  # hidden: not a sound, not reported
+        }
+    )
+    dest = tmp_path / "b.zip"
+    summary = backup.create_backup(phone, dest)
+    assert summary.files == 2
+    assert dict(summary.skipped_files) == {
+        "Ringtones/ends with dot.": "its name ends with a dot or space",
+        "Ringtones/tone\ufffd3pm.mp3": "its name has hidden control characters in it",
+        "Notifications/huge.ogg": "it's larger than 0 MB",
+        "Alarms/A/B/C/D/deep.ogg": "it's more than 3 folders deep",
+        "Alarms/bad. /x.ogg": "a folder name ends with a dot or space",
+    }
+    with zipfile.ZipFile(dest) as zf:
+        names = set(zf.namelist())
+    assert names == {"manifest.json", "Ringtones/fine.mp3", f"Ringtones/{family}"}
+
+    # The joiner name survives a restore to another phone.
+    other = PhoneWithFiles()
+    with backup.open_backup(dest) as zf:
+        plan = backup.plan_restore(other, backup.read_manifest(zf))
+    backup.restore(other, dest, plan)
+    assert other.files[f"/sdcard/Ringtones/{family}"] == b"g" * 10
