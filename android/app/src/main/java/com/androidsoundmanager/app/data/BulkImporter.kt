@@ -156,6 +156,7 @@ class BulkImporter(private val context: Context) {
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                         when {
                             isHiddenOrSystem(name) -> planner.hiddenFolder()
+                            isPathTooLong(path) -> planner.skip(name, SkipReason.PATH_TOO_LONG)
                             dir.depth + 1 >= MAX_WALK_DEPTH -> planner.skip(name, SkipReason.TOO_DEEP)
                             seen.add(id) -> queue.addLast(Dir(id, path, dir.depth + 1))
                         }
@@ -172,7 +173,7 @@ class BulkImporter(private val context: Context) {
     /**
      * Reads the whole zip once to list it (the folder it becomes depends on every entry). Entry
      * sizes are measured by reading them, never taken from the zip. Reading stops after
-     * [MAX_ZIP_ENTRIES] entries or [MAX_IMPORT_TOTAL_BYTES] of data.
+     * [MAX_ZIP_ENTRIES] entries or [MAX_IMPORT_TOTAL_BYTES] of data, see [ZipReader].
      */
     private fun scanZip(source: ImportSource.Zip, shouldStop: () -> Boolean): ImportScan {
         val uri = source.uri
@@ -187,24 +188,19 @@ class BulkImporter(private val context: Context) {
             val input = resolver.openInputStream(uri)
                 ?: return failed(source, ImportOrigin.ZIP, "Couldn't open the zip.")
             input.use { raw ->
-                val zip = ZipInputStream(BufferedInputStream(raw))
+                val zip = ZipReader(ZipInputStream(BufferedInputStream(raw)), shouldStop = shouldStop)
                 var index = 0
-                var read = 0L
                 while (true) {
-                    if (shouldStop()) throw CopyStopped()
-                    val entry = zip.nextEntry ?: break
+                    val entry = zip.next() ?: break
                     if (++index > MAX_ZIP_ENTRIES) {
                         planner.note("Only the first $MAX_ZIP_ENTRIES files in the zip were looked at.")
                         break
                     }
-                    val size = measure(zip, MAX_IMPORT_TOTAL_BYTES - read, shouldStop)
-                    if (size < 0) {
-                        planner.note("Only the first 4 GB of the zip were looked at.")
-                        break
-                    }
-                    read += size
-                    planner.add(
-                        splitZipPath(entry.name),
+                    val size = zip.skipRest()
+                    // Over-long names are skipped before being split (see addZipEntry), and only
+                    // the sound entries' names are kept.
+                    planner.addZipEntry(
+                        entry.name,
                         isDirectory = entry.isDirectory,
                         ref = ImportRef.Entry(index, entry.name),
                         tooBig = size > MAX_COPY_BYTES,
@@ -213,6 +209,9 @@ class BulkImporter(private val context: Context) {
             }
         } catch (e: CopyStopped) {
             throw e
+        } catch (e: ZipTooBig) {
+            // The entry that went over isn't listed; everything before it is.
+            planner.note("Only the first 4 GB of the zip were looked at.")
         } catch (e: ZipException) {
             error = zipErrorMessage(e.message)
         } catch (e: EOFException) {
@@ -223,19 +222,6 @@ class BulkImporter(private val context: Context) {
             error = "Couldn't read the zip."
         }
         return ImportScan(source, planner.build(), error)
-    }
-
-    /** Reads the current entry to its end; its real size, or -1 once over [budget]. */
-    private fun measure(input: InputStream, budget: Long, shouldStop: () -> Boolean): Long {
-        val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            if (shouldStop()) throw CopyStopped()
-            val n = input.read(buffer)
-            if (n < 0) return total
-            total += n
-            if (total > budget) return -1
-        }
     }
 
     /**
@@ -294,6 +280,11 @@ class BulkImporter(private val context: Context) {
                     skipped += Skipped(sound.name, reason)
                     return reason != SkipReason.TOTAL
                 }
+                // More data than when the zip was looked at: it changed, stop reading it.
+                is ZipTooBig -> {
+                    skipped += Skipped(sound.name, SkipReason.CHANGED)
+                    return false
+                }
                 is NotPlayable -> skipped += Skipped(sound.name, SkipReason.NOT_PLAYABLE)
                 // The zip itself broke mid-entry: nothing after this can be read.
                 is ZipException, is EOFException -> {
@@ -309,14 +300,13 @@ class BulkImporter(private val context: Context) {
             val wanted = sounds.associateBy { (it.ref as ImportRef.Entry).index }
             try {
                 resolver.openInputStream(scan.source.uri)?.use { raw ->
-                    val zip = ZipInputStream(BufferedInputStream(raw))
+                    // Entries that aren't wanted (and what's left of one that was cut short) are
+                    // read through measured, against the same 4 GB limit as the first look, and
+                    // stop as soon as asked: see ZipReader.
+                    val zip = ZipReader(ZipInputStream(BufferedInputStream(raw)), shouldStop = shouldStop)
                     var index = 0
                     while (processed < wanted.size) {
-                        if (shouldStop()) {
-                            stopped = true
-                            break
-                        }
-                        val entry = zip.nextEntry ?: break
+                        val entry = zip.next() ?: break
                         val sound = wanted[++index] ?: continue
                         processed++
                         if (entry.name != (sound.ref as ImportRef.Entry).rawName) {
@@ -324,9 +314,14 @@ class BulkImporter(private val context: Context) {
                             continue
                         }
                         onProgress(ImportProgress(processed, sounds.size, sound.title))
-                        if (!saveOne(zip, sound)) break
+                        if (!saveOne(zip.entryData, sound)) break
                     }
                 } ?: run { error = "Couldn't open the zip." }
+            } catch (e: CopyStopped) {
+                stopped = true
+            } catch (e: ZipTooBig) {
+                // More data than the first look found: the zip changed. The sounds not reached
+                // are listed as such below.
             } catch (e: ZipException) {
                 error = zipErrorMessage(e.message)
             } catch (e: EOFException) {

@@ -74,15 +74,21 @@ private val Locked = DialogProperties(dismissOnBackPress = false, dismissOnClick
 /**
  * Adds several sounds straight into the sound folders: looks through [request] ("Looking for
  * sounds…"), asks where they should go (type and folder, listing what will be skipped), then
- * saves them one by one ("Adding 5 of 40…") with Cancel. [onFinished] gets null when nothing was
- * attempted (cancelled before adding, or nothing readable).
+ * saves them one by one ("Adding 5 of 40…") with Cancel. [onAdding] is told when the user
+ * presses Add. [onFinished] gets null when nothing was attempted (cancelled before adding, or
+ * nothing readable).
  *
  * All reading and writing happens off the main thread. Cancel stops between files, or during a
  * file's copy, in which case that half-written (still invisible) file is removed.
  */
 @RequiresApi(Build.VERSION_CODES.Q)
 @Composable
-fun BulkImportFlow(request: ImportRequest, initialType: SoundType, onFinished: (ImportDone?) -> Unit) {
+fun BulkImportFlow(
+    request: ImportRequest,
+    initialType: SoundType,
+    onAdding: () -> Unit = {},
+    onFinished: (ImportDone?) -> Unit,
+) {
     val context = LocalContext.current
     val importer = remember { BulkImporter(context.applicationContext) }
     val scope = rememberCoroutineScope()
@@ -234,6 +240,7 @@ fun BulkImportFlow(request: ImportRequest, initialType: SoundType, onFinished: (
                             val destination = check.folder ?: return@TextButton
                             val chosen = type
                             saving = true
+                            onAdding()
                             scope.launch {
                                 val job = coroutineContext.job
                                 val result = withContext(Dispatchers.IO) {

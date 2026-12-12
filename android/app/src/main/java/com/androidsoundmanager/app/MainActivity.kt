@@ -17,6 +17,7 @@ import com.androidsoundmanager.app.data.MAX_IMPORT_SOUNDS
 import com.androidsoundmanager.app.data.ShareKind
 import com.androidsoundmanager.app.data.acceptsIncomingUris
 import com.androidsoundmanager.app.data.shareKind
+import com.androidsoundmanager.app.data.sharedLinks
 import com.androidsoundmanager.app.ui.App
 import com.androidsoundmanager.app.ui.Incoming
 import com.androidsoundmanager.app.ui.SoundManagerTheme
@@ -37,6 +38,9 @@ class MainActivity : ComponentActivity() {
             SoundManagerTheme {
                 App(
                     shared = shared,
+                    // Adding has started: if the activity is recreated now, the share must not be
+                    // offered again (pressing Add twice would add every sound twice).
+                    onShareTaken = { shared = null },
                     onShareClosed = { saved ->
                         shared = null
                         // Cancelled: go straight back to the app the file came from.
@@ -87,8 +91,10 @@ class MainActivity : ComponentActivity() {
  * so it's checked:
  *  - one audio/video file (editor), one zip, or several audio files, as content:// links only
  *    (see [shareKind]);
- *  - the sender granted read access to them. Android only lets an app grant access it has
- *    itself, so another app can't use this one to read files it couldn't read on its own;
+ *  - the sender granted read access to them, which Android does for the links in the intent's
+ *    ClipData: when there is one, only links listed in it are taken (see [sharedLinks]).
+ *    Android only lets an app grant access it has itself, so another app can't use this one to
+ *    read files it couldn't read on its own;
  *  - none is one of this app's own content providers, including with a "0@" user prefix (which
  *    would let another app read our files through us), see [acceptsIncomingUris].
  * At most [MAX_IMPORT_SOUNDS] files are taken from one share; the rest are counted and reported.
@@ -96,18 +102,18 @@ class MainActivity : ComponentActivity() {
 private fun incomingShare(context: Context, intent: Intent?): Incoming? {
     if (intent == null) return null
     if (intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) return null
-    val uris: List<Uri> = when (intent.action) {
-        Intent.ACTION_SEND -> listOfNotNull(
-            IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                ?: intent.clipData?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.uri,
-        )
+    val streams: List<Uri> = when (intent.action) {
+        Intent.ACTION_SEND ->
+            listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
         Intent.ACTION_SEND_MULTIPLE ->
             IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
                 ?.filterNotNull()
-                ?: intent.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }
-                ?: emptyList()
+                .orEmpty()
         else -> return null
     }
+    // Read access is granted to the ClipData's links only: prefer those (see sharedLinks).
+    val clip = intent.clipData?.let { c -> (0 until c.itemCount).mapNotNull { c.getItemAt(it).uri } }
+    val uris = sharedLinks(intent.action == Intent.ACTION_SEND_MULTIPLE, streams, clip)
     val kind = shareKind(intent.action, intent.type, uris.map { it.scheme }) ?: return null
     val taken = uris.take(MAX_IMPORT_SOUNDS)
     if (!context.acceptsIncomingUris(taken)) return null
