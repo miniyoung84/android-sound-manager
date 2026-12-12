@@ -29,6 +29,8 @@ private const val MAX_IDLE_POLLS = 1_000 // ~10 s without progress means the cod
 private const val AAC_BITRATE = 192_000
 private const val MAX_AAC_SAMPLE_RATE = 48_000
 
+private val EMPTY_MIX = FloatArray(0) to FloatArray(0)
+
 private class PcmFormat(val sampleRate: Int, val channels: Int, val encoding: Int)
 
 /**
@@ -62,7 +64,11 @@ object AudioEngine {
             }
             val peaks = collector?.finish()
             if (peaks == null || frames == 0L) throw EditError("Couldn't find any sound in that file.")
-            Analysis(frames * 1000 / sampleRate, peaks)
+            val durationMs = frames * 1000 / sampleRate
+            if (durationMs < MIN_SELECTION_MS) {
+                throw EditError("That sound is too short to edit (under a tenth of a second).")
+            }
+            Analysis(durationMs, peaks)
         }
 
     /**
@@ -99,6 +105,8 @@ object AudioEngine {
                 }
                 val inChannels = fmt.channels
                 val frames = count / inChannels
+                // Surround sound is folded down to stereo (centre to both sides, LFE dropped).
+                val (toLeft, toRight) = if (inChannels > 2) stereoDownmix(inChannels) else EMPTY_MIX
                 val pcm = ShortArray(frames * enc.channels)
                 var written = 0
                 val length = endFrame - startFrame
@@ -111,14 +119,14 @@ object AudioEngine {
                     if (inChannels <= 2) {
                         for (c in 0 until inChannels) pcm[written++] = toPcm16(samples[base + c] * k)
                     } else {
-                        // Surround sound: fold left-side and right-side channels into stereo.
                         var left = 0f
                         var right = 0f
                         for (c in 0 until inChannels) {
-                            if (c % 2 == 0) left += samples[base + c] else right += samples[base + c]
+                            left += samples[base + c] * toLeft[c]
+                            right += samples[base + c] * toRight[c]
                         }
-                        pcm[written++] = toPcm16(left / ((inChannels + 1) / 2) * k)
-                        pcm[written++] = toPcm16(right / (inChannels / 2) * k)
+                        pcm[written++] = toPcm16(left * k)
+                        pcm[written++] = toPcm16(right * k)
                     }
                 }
                 enc.write(pcm, written)

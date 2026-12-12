@@ -65,6 +65,50 @@ fun envelope(frame: Long, lengthFrames: Long, fadeInFrames: Long, fadeOutFrames:
     return factor
 }
 
+/**
+ * A trim range [startMs]..[endMs] moved inside a [durationMs]-long sound, at least
+ * [MIN_SELECTION_MS] long (or the whole sound, if it is shorter than that).
+ */
+fun clampRange(startMs: Long, endMs: Long, durationMs: Long): Pair<Long, Long> {
+    val duration = durationMs.coerceAtLeast(0)
+    val minLength = minOf(MIN_SELECTION_MS, duration)
+    val start = startMs.coerceIn(0, duration - minLength)
+    val end = endMs.coerceIn(start + minLength, duration)
+    return start to end
+}
+
+private const val MINUS_3_DB = 0.7071f
+
+/**
+ * How much of each input channel goes into the left and right output channels, for folding
+ * [channels] channels (in Android's order: front left, front right, centre, LFE, back/side
+ * left, back/side right, ...) down to stereo. Uses the usual ITU mix (centre and surrounds at
+ * -3 dB, LFE dropped), scaled so the output can't be louder than the loudest input channel.
+ * Layouts without a standard mix are averaged into both sides.
+ */
+fun stereoDownmix(channels: Int): Pair<FloatArray, FloatArray> {
+    // Per input channel: (left, right) weight before scaling.
+    val c = MINUS_3_DB
+    val layout: List<Pair<Float, Float>>? = when (channels) {
+        1 -> listOf(1f to 1f)
+        2 -> listOf(1f to 0f, 0f to 1f)
+        3 -> listOf(1f to 0f, 0f to 1f, c to c) // L R C
+        4 -> listOf(1f to 0f, 0f to 1f, c to 0f, 0f to c) // quad: L R BL BR
+        5 -> listOf(1f to 0f, 0f to 1f, c to c, c to 0f, 0f to c) // 5.0: L R C BL BR
+        6 -> listOf(1f to 0f, 0f to 1f, c to c, 0f to 0f, c to 0f, 0f to c) // 5.1
+        8 -> listOf(1f to 0f, 0f to 1f, c to c, 0f to 0f, c to 0f, 0f to c, c to 0f, 0f to c) // 7.1
+        else -> null
+    }
+    if (layout == null) {
+        val share = 1f / channels.coerceAtLeast(1)
+        return FloatArray(channels) { share } to FloatArray(channels) { share }
+    }
+    val leftSum = layout.sumOf { it.first.toDouble() }.toFloat()
+    val rightSum = layout.sumOf { it.second.toDouble() }.toFloat()
+    return FloatArray(channels) { layout[it].first / leftSum } to
+        FloatArray(channels) { layout[it].second / rightSum }
+}
+
 fun msToFrames(ms: Long, sampleRate: Int): Long = (ms * sampleRate / 1000.0).roundToLong()
 
 /**

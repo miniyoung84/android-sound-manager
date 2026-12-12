@@ -100,7 +100,14 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
     var openFolders by remember(type) { mutableStateOf(setOf<String>()) }
 
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) editor = EditorSource(uri, repo.displayTitle(uri), isCopy = false)
+        if (uri != null) {
+            scope.launch {
+                // The name comes from the picked file's provider (maybe a cloud drive): read it
+                // off the main thread.
+                val title = withContext(Dispatchers.IO) { repo.displayTitle(uri) }
+                editor = EditorSource(uri, title, isCopy = false)
+            }
+        }
     }
     val trash = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult(),

@@ -1,10 +1,15 @@
 package com.androidsoundmanager.app.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -50,7 +55,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.androidsoundmanager.app.data.SoundRepository
 import com.androidsoundmanager.app.data.SoundType
 import kotlinx.coroutines.Dispatchers
@@ -196,11 +203,16 @@ private const val CONTACTS_REASON =
     "To give contacts their own ringtone, Sound Manager needs access to your contacts. It only " +
         "reads names and ringtones (never phone numbers) and never sends anything off the phone."
 
-/** Shows [content] once [permission] is granted; otherwise explains why and asks. */
+/**
+ * Shows [content] once [permission] is granted; otherwise explains why and asks. Once Android
+ * stops asking ("Don't ask again", or denied twice), the button opens the app's settings page
+ * instead, and the permission is checked again on returning.
+ */
 @Composable
 fun PermissionGate(permission: String, reason: String, content: @Composable () -> Unit) {
     val context = LocalContext.current
     var ok by remember(permission) { mutableStateOf(granted(context, permission)) }
+    var blocked by rememberSaveable(permission) { mutableStateOf(false) }
     val request = if (permission == Manifest.permission.WRITE_CONTACTS) {
         arrayOf(Manifest.permission.READ_CONTACTS, permission)
     } else {
@@ -208,7 +220,19 @@ fun PermissionGate(permission: String, reason: String, content: @Composable () -
     }
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { results -> ok = results.values.all { it } }
+    ) { results ->
+        // Checked directly: a cancelled request comes back with no results at all.
+        ok = granted(context, permission)
+        // Refused, and Android won't show its dialog again: only Settings can grant it now.
+        val activity = context.findActivity()
+        blocked = !ok && activity != null && results.any { (p, yes) ->
+            !yes && !ActivityCompat.shouldShowRequestPermissionRationale(activity, p)
+        }
+    }
+    LifecycleResumeEffect(permission) {
+        ok = granted(context, permission)
+        onPauseOrDispose { }
+    }
 
     if (ok) {
         content()
@@ -225,7 +249,38 @@ fun PermissionGate(permission: String, reason: String, content: @Composable () -
                 textAlign = TextAlign.Center,
                 modifier = Modifier.widthIn(max = 420.dp),
             )
-            Button(onClick = { launcher.launch(request) }) { Text("Allow access") }
+            if (blocked) {
+                Text(
+                    "Android won't ask again. In Settings, open Permissions and allow it there.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.widthIn(max = 420.dp),
+                )
+                Button(onClick = { openAppSettings(context) }) { Text("Open settings") }
+            } else {
+                Button(onClick = { launcher.launch(request) }) { Text("Allow access") }
+            }
         }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/** This app's page in Settings (permissions, notifications, ...). */
+private fun openAppSettings(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    )
+    if (context.findActivity() == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        // No settings app to open: nothing more to do here.
     }
 }

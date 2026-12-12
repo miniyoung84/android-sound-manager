@@ -24,24 +24,51 @@ class PreviewPlayer(private val context: Context) {
 
     private fun play(uri: Uri) {
         stop()
-        player = runCatching {
-            MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build(),
-                )
-                setDataSource(context, uri)
-                setOnCompletionListener { stop() }
-                prepare()
-                start()
-            }
-        }.getOrNull()
-        playing = if (player != null) uri else null
+        val p = newMediaPlayer(context, uri) ?: return
+        // Callbacks come on the main thread; ones from a player already replaced are ignored.
+        p.setOnPreparedListener { if (player === it) it.start() }
+        p.setOnCompletionListener { ended(it) }
+        p.setOnErrorListener { mp, _, _ ->
+            ended(mp)
+            true
+        }
+        player = p
+        playing = uri
+        try {
+            p.prepareAsync() // off the main thread; starts in onPrepared
+        } catch (_: IllegalStateException) {
+            stop()
+        }
+    }
+
+    /** Finished or failed: this class's stop(), not MediaPlayer.stop(), so it's released. */
+    private fun ended(mp: MediaPlayer) {
+        if (player === mp) stop()
     }
 
     fun stop() {
-        player?.run { runCatching { stop() }; release() }
+        player?.run {
+            runCatching { stop() }
+            release()
+        }
         player = null
         playing = null
+    }
+}
+
+/**
+ * A media player with [uri] loaded but not yet prepared, or null if the file can't be opened
+ * (the player is released again then, so it doesn't leak).
+ */
+internal fun newMediaPlayer(context: Context, uri: Uri): MediaPlayer? {
+    val p = MediaPlayer()
+    return try {
+        p.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+        p.setDataSource(context, uri)
+        p
+    } catch (_: Exception) {
+        p.release()
+        null
     }
 }
 
