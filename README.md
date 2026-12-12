@@ -22,6 +22,7 @@ USB-connected Android phone, from both the desktop and the phone.
 | ✅ | Extract audio from video files, keeping the original quality when possible | Desktop |
 | ✅ | Download audio from YouTube and other video sites (progress, cancel, size/length limits) | Desktop |
 | ✅ | Local sound library: preview, import by drag-and-drop, send to the phone | Desktop |
+| ✅ | Add whole folders and zip files (dropped or picked), keeping their subfolders | Desktop |
 | ✅ | Organize sounds in folders (up to 3 levels) on the PC and the phone; a library folder is mirrored on the phone | Both |
 | ✅ | Waveform editor: trim, fade, volume, loudness normalize, preview, undo/redo | Desktop |
 | ✅ | Set the default ringtone, notification, and alarm sounds (per SIM, with Undo) | Desktop |
@@ -65,6 +66,14 @@ select it with one tap.
 - **Downloads and imports:** only http(s) links, one video per link, size and length limits,
   partial downloads kept in a temp folder, ffmpeg inputs forced to local files, and phone file
   names sanitized before they are saved on Windows. Imports never overwrite library files.
+- **Folders and zip files:** treated as untrusted. Zip entries are never extracted by their
+  own paths: each sound is copied out, one at a time, under a cleaned name into a fresh temp
+  folder, and deleted once it has been imported or uploaded. Entries with `..`, links,
+  password-protected entries, zips inside zips, hidden files and `__MACOSX` are skipped; sizes
+  are counted while unzipping (200 MB per sound, 4 GB in all, never trusting the zip's own
+  figures), and a zip claiming more than 20,000 entries is refused before it is read. Folders
+  are walked without following links or junctions, at most 10 levels and 20,000 entries.
+  Folder and file names lose control, invisible and text-direction characters.
 - **Privacy:** contact names stay in memory for display; phone numbers are never read. The
   one exception is a backup you choose to make: it includes the names of contacts that have
   their own ringtone (so they can be matched on a new phone), never their numbers. A pre-commit
@@ -105,6 +114,9 @@ Roughly in build order. Check items off as they land.
 - [x] Show which sound is currently the default in each tab
 - [x] Changing a default takes a menu pick plus a confirmation (no accidental one-click changes)
 - [x] Drag and drop files from Explorer onto a tab to upload them (asks before replacing)
+- [x] Upload or drop whole folders and zip files: each becomes a folder of the same name
+      (a zip holding one top folder uses that folder), subfolders kept up to 3 levels deep,
+      deeper ones merged; anything that isn't audio is listed and skipped
 - [x] Run ADB calls in a background thread so the UI never freezes
 - [x] Auto-detect the phone being plugged in, unplugged, or authorized
 - [x] Show the phone's own name (Settings > About phone) instead of its model code
@@ -128,6 +140,8 @@ Roughly in build order. Check items off as they land.
 - [x] Import from a local video or audio file (extract audio; copy without re-encoding when possible)
 - [x] Local library folder (`%USERPROFILE%\Music\Android Sound Manager`) shown as its own tab,
       with preview playback, drag-and-drop import, Recycle Bin delete, and "Send to phone"
+- [x] Import whole folders and zip files into the library (videos inside have their audio
+      taken out), keeping their subfolders
 - [x] Folders: filter by folder, make folders and move sounds between them in the library;
       sounds sent to the phone land in the folder of the same name, and the phone tabs,
       contacts, backups and the phone app all see subfolders
@@ -275,6 +289,7 @@ src/soundmanager/
   journal.py      Write-ahead journal that repairs changes interrupted by a disconnect
   audio.py        ffmpeg-based extraction and editing
   library.py      Local sound library (import, list, remembered sound lengths)
+  incoming.py     Dropped or picked folders and zip files: safe unzipping and limits
   youtube.py      yt-dlp audio downloads with safety limits
   tools.py        Locates adb / ffmpeg / ffprobe / node
   procs.py        Runs ffmpeg / Gradle with time limits; stops them on cancel or exit

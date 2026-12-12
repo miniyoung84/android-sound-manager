@@ -1071,3 +1071,118 @@ def test_invisible_characters_in_phone_names_are_shown(window, monkeypatch):
     assert shown == {"tone.mp3", "tone\u27e8U+200B\u27e9.mp3"}
     combo = {contacts.sound_combo.itemText(i) for i in range(contacts.sound_combo.count())}
     assert "tone\u27e8U+200B\u27e9.mp3" in combo
+
+
+# --------------------------------------------------------------------------- folders and zips
+
+
+def test_library_imports_folders_and_zips_into_the_folder_shown(window, tmp_path, monkeypatch):
+    import zipfile
+
+    from soundmanager import library
+    from soundmanager.ui import library_panel as lp
+
+    lib = tmp_path / "lib"
+    (lib / "Games").mkdir(parents=True)
+    panel = window.library_panel
+    panel.refresh()
+    assert wait_until(lambda: not window.media_runner.busy)
+    panel.folder_filter.set_folders(["Games"])
+    panel.folder_filter.setCurrentIndex(panel.folder_filter.findData("Games"))
+
+    imported, shown = [], []
+
+    def fake_import(src, directory, folder=""):
+        imported.append((folder, src.name, src.read_bytes()))  # read now: temp files go away
+        return Path(directory) / folder / src.name
+
+    monkeypatch.setattr(library, "import_file", fake_import)
+    monkeypatch.setattr(lp, "message", lambda _p, title, text, **k: shown.append(text))
+
+    zelda = tmp_path / "Zelda"
+    (zelda / "Items").mkdir(parents=True)
+    (zelda / "Items" / "rupee.ogg").write_bytes(b"r")
+    (zelda / "readme.txt").write_bytes(b"x")
+    pack = tmp_path / "Pack.zip"
+    with zipfile.ZipFile(pack, "w") as zf:
+        zf.writestr("Pack/a.mp3", b"a")
+        zf.writestr("../escape.mp3", b"e")
+
+    panel.import_paths([str(zelda), str(pack)])
+    assert wait_until(lambda: len(imported) == 2 and not window.media_runner.busy)
+    assert imported == [("Games/Zelda/Items", "rupee.ogg", b"r"), ("Games/Pack", "a.mp3", b"a")]
+    assert len(shown) == 1 and "readme.txt: not a sound" in shown[0]
+    assert "escape.mp3: an unsafe path in the zip" in shown[0]
+    assert not (tmp_path / "escape.mp3").exists()
+
+
+def test_phone_upload_of_a_zip_and_a_folder(window, tmp_path, monkeypatch):
+    import zipfile
+
+    files = [FILE, adb.RemoteFile("/sdcard/Ringtones/mix/tone.mp3", 10, 1_700_000_000)]
+    monkeypatch.setattr(
+        adb.AdbDevice, "list_dir", lambda self, d: files if d.endswith("Ringtones") else []
+    )
+    panel = window.panels[0]
+    panel.refresh()
+    assert wait_until(lambda: panel.table.rowCount() == 2 and not window.runner.busy)
+
+    pushed, prompts = [], []
+
+    def fake_push(self, p, d, name=None):
+        pushed.append((d, name or p.name, p.read_bytes()))
+        return f"{d}/{name or p.name}"
+
+    monkeypatch.setattr(adb.AdbDevice, "push", fake_push)
+    monkeypatch.setattr(
+        mw, "_message", lambda _p, title, text, **k: prompts.append((title, text)) or True
+    )
+    mix = tmp_path / "Mix.zip"
+    with zipfile.ZipFile(mix, "w") as zf:
+        zf.writestr("tone.mp3", b"new tone")  # the phone has mix/tone.mp3: replaced after asking
+        zf.writestr("Sub/beep.ogg", b"beep")
+        zf.writestr("notes.txt", b"x")
+    folder = tmp_path / "Extra"
+    folder.mkdir()
+    (folder / "beep.ogg").write_bytes(b"other beep")
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    (one / "same.mp3").write_bytes(b"1")
+    (two / "same.mp3").write_bytes(b"2")  # same name, same place: saved as "same (2).mp3"
+
+    panel.upload_paths([str(mix), str(folder), str(one / "same.mp3"), str(two / "same.mp3")])
+    assert wait_until(lambda: len(pushed) == 5 and not window.runner.busy)
+    assert [t for t, _ in prompts] == ["Not audio", "Replace files?"]
+    assert "notes.txt: not a sound" in prompts[0][1]
+    assert prompts[1][1].endswith("mix/tone.mp3")  # spelled the way the phone has it
+    assert pushed == [
+        ("/sdcard/Ringtones/mix", "tone.mp3", b"new tone"),
+        ("/sdcard/Ringtones/mix/Sub", "beep.ogg", b"beep"),
+        ("/sdcard/Ringtones/Extra", "beep.ogg", b"other beep"),
+        ("/sdcard/Ringtones", "same.mp3", b"1"),
+        ("/sdcard/Ringtones", "same (2).mp3", b"2"),
+    ]
+
+
+def test_drop_accepts_folders(window, tmp_path):
+    from PySide6.QtCore import QMimeData, QUrl
+
+    folder = tmp_path / "Sounds"
+    folder.mkdir()
+    (tmp_path / "a.mp3").write_bytes(b"x")
+    data = QMimeData()
+    data.setUrls(
+        [
+            QUrl.fromLocalFile(str(folder)),
+            QUrl.fromLocalFile(str(tmp_path / "a.mp3")),
+            QUrl.fromLocalFile(str(tmp_path / "missing.mp3")),
+            QUrl("https://example.com/x.mp3"),
+        ]
+    )
+
+    class Event:
+        def mimeData(self):
+            return data
+
+    assert window.panels[0].table._local_files(Event()) == [str(folder), str(tmp_path / "a.mp3")]

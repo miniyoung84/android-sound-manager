@@ -5,6 +5,7 @@ Works without a phone; only "Send to phone" needs one.
 
 from __future__ import annotations
 
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import adb, library, procs, youtube
+from .. import adb, audio, incoming, library, procs, youtube
 from .common import (
     TOP_LEVEL,
     DropTable,
@@ -36,14 +37,18 @@ from .common import (
     human_size,
     in_folder,
     message,
+    summarize,
 )
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
 
 IMPORT_FILTER = (
-    "Audio or video ("
-    + " ".join(f"*{e}" for e in library.AUDIO_EXTENSIONS + library.VIDEO_EXTENSIONS)
+    "Audio, video or zip ("
+    + " ".join(
+        f"*{e}"
+        for e in library.AUDIO_EXTENSIONS + library.VIDEO_EXTENSIONS + incoming.ZIP_EXTENSIONS
+    )
     + ");;All files (*)"
 )
 
@@ -100,9 +105,14 @@ class LibraryPanel(QWidget):
         yt_row.addWidget(self.update_button)
 
         # --- actions row
-        import_button = QPushButton("Import file…")
-        import_button.setToolTip("Add an audio file, or extract the audio from a video")
-        import_button.clicked.connect(self.import_dialog)
+        import_button = QPushButton("Import")
+        import_button.setToolTip(
+            "Add audio files, take the audio out of videos, or add a whole folder or zip file"
+        )
+        import_menu = QMenu(self)
+        import_menu.addAction("Files (audio, video or zip)…", self.import_dialog)
+        import_menu.addAction("A folder…", self.import_folder_dialog)
+        import_button.setMenu(import_menu)
         self.play_button = QPushButton("▶ Play")
         self.play_button.clicked.connect(self.play)
         stop_button = QPushButton("■ Stop")
@@ -166,7 +176,8 @@ class LibraryPanel(QWidget):
         self.table.doubleClicked.connect(lambda _: self.play())
 
         hint = QLabel(
-            f"{directory}  ·  drag audio or video files here to import (into the folder shown)  ·  "
+            f"{directory}  ·  drag audio or video files, folders or zip files here to import "
+            "(into the folder shown)  ·  "
             "sounds sent to the phone go into a folder of the same name there  ·  "
             "only download audio you have the rights to use"
         )
@@ -415,28 +426,61 @@ class LibraryPanel(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(self, "Import audio or video", "", IMPORT_FILTER)
         self.import_paths(paths)
 
+    def import_folder_dialog(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Import a folder of sounds")
+        if path:
+            self.import_paths([path])
+
     def import_paths(self, paths: list[str]) -> None:
+        """Import files, folders and zip files (into the folder shown). A folder or zip becomes
+        a folder of the same name, keeping what's inside it in its subfolders."""
         if not paths or self._busy:
             return
-        allowed = library.AUDIO_EXTENSIONS + library.VIDEO_EXTENSIONS
-        files = [Path(p) for p in paths]
-        skipped = [p.name for p in files if p.suffix.lower() not in allowed]
-        files = [p for p in files if p.suffix.lower() in allowed]
-        if skipped:
-            message(self, "Not audio or video", "Skipping:\n\n" + "\n".join(skipped))
-        if not files:
+        found = incoming.find(paths, library.AUDIO_EXTENSIONS + library.VIDEO_EXTENSIONS)
+        if found.skipped and not found.sources:
+            message(self, "Nothing to import", summarize(found.skipped))
             return
-        directory, folder = self.directory, self.folder_filter.target()
+        if not found.sources:
+            return
+        directory, target = self.directory, self.folder_filter.target()
         added: list[Path] = []
+        failed_files: list[str] = []
 
         def work():
-            for p in files:
-                procs.check_cancelled()  # between files: each is either imported or not
-                added.append(library.import_file(p, directory, folder))
+            with (
+                tempfile.TemporaryDirectory(
+                    prefix="asm-incoming-", ignore_cleanup_errors=True
+                ) as temp,
+                incoming.Extractor(Path(temp)) as extract,
+            ):
+                for source in found.sources:
+                    procs.check_cancelled()  # between files: each is either imported or not
+                    folder = incoming.join_folder(target, source.folder)
+                    try:
+                        local = extract.local_file(source)
+                    except incoming.Skip as exc:
+                        failed_files.append(f"{incoming.clean_display(source.shown)}: {exc}")
+                        continue
+                    try:
+                        added.append(library.import_file(local, directory, folder))
+                    except audio.AudioError as exc:
+                        failed_files.append(f"{incoming.clean_display(source.shown)}: {exc}")
+                    finally:
+                        extract.discard(local)
+
+        def report():
+            left_out = found.skipped + failed_files
+            if left_out:
+                message(
+                    self,
+                    "Import",
+                    f"Imported {len(added)} file(s). These weren't:\n\n" + summarize(left_out),
+                )
 
         def done(_):
             self.main.status(f"Imported {len(added)} file(s) into the library.")
             self.refresh(select=added[-1] if added else None)
+            report()
 
         def failed(exc):
             self.main.show_error(exc)

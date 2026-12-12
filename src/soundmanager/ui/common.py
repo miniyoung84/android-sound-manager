@@ -150,7 +150,8 @@ def summarize(lines: list[str], limit: int = 12) -> str:
 
 
 class DropTable(QTableWidget):
-    """Table that accepts local files dragged in from Explorer."""
+    """Table that accepts local files and folders (zip files included) dragged in from
+    Explorer."""
 
     files_dropped = Signal(list)
 
@@ -164,9 +165,8 @@ class DropTable(QTableWidget):
     def _local_files(event) -> list[str]:
         data = event.mimeData()
         urls = data.urls() if data.hasUrls() else []
-        return [
-            u.toLocalFile() for u in urls if u.isLocalFile() and Path(u.toLocalFile()).is_file()
-        ]
+        paths = [Path(u.toLocalFile()) for u in urls if u.isLocalFile()]
+        return [str(p) for p in paths if p.is_file() or p.is_dir()]
 
     def dragEnterEvent(self, event):
         if self.acceptDrops() and self._local_files(event):

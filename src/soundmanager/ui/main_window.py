@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import tempfile
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import adb, backup, companion, library, phone_sounds, procs, sound_links
+from .. import adb, backup, companion, incoming, library, phone_sounds, procs, sound_links
 from ..journal import Journal
 from ..tools import tool_status
 from .app_sounds_panel import AppSoundsPanel
@@ -42,6 +43,7 @@ from .common import (
     human_size,
     in_folder,
     message,
+    summarize,
 )
 from .contacts_panel import ContactsPanel
 from .library_panel import LibraryPanel
@@ -50,7 +52,11 @@ from .wifi_dialog import WifiDialog
 
 log = logging.getLogger(__name__)
 
-AUDIO_FILTER = "Audio files (" + " ".join(f"*{e}" for e in AUDIO_EXTENSIONS) + ");;All files (*)"
+AUDIO_FILTER = (
+    "Audio or zip files ("
+    + " ".join(f"*{e}" for e in AUDIO_EXTENSIONS + incoming.ZIP_EXTENSIONS)
+    + ");;All files (*)"
+)
 DEFAULT_LIBRARY = library.DEFAULT_LIBRARY
 DEVICE_POLL_MS = 2500
 # On close, how long to wait for a running step (an upload, a setting) to finish before quitting.
@@ -132,8 +138,15 @@ class FolderPanel(PhonePanel):
         self.table.files_dropped.connect(self.upload_paths)
 
         buttons = QHBoxLayout()
+        upload_button = QPushButton("Upload")
+        upload_button.setToolTip("Send audio files, a folder or a zip file to the phone")
+        upload_menu = QMenu(self)
+        upload_menu.addAction("Files (audio or zip)…", self.upload)
+        upload_menu.addAction("A folder…", self.upload_folder)
+        upload_button.setMenu(upload_menu)
+        buttons.addWidget(upload_button)
+        self.action_widgets.append(upload_button)
         for text, slot in (
-            ("Upload…", self.upload),
             ("Download", self.download),
             ("Delete", self.delete),
             ("Refresh", self.refresh),
@@ -162,8 +175,8 @@ class FolderPanel(PhonePanel):
         self.current_label.setTextFormat(Qt.TextFormat.RichText)
         self.current_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         hint = QLabel(
-            f"{remote_dir}  ·  drag audio files here to upload (into the folder shown; sounds "
-            "from the PC library keep their library folder)"
+            f"{remote_dir}  ·  drag audio files, folders or zip files here to upload (into the "
+            "folder shown; sounds from the PC library keep their library folder)"
         )
         hint.setStyleSheet("color: gray;")
 
@@ -261,11 +274,26 @@ class FolderPanel(PhonePanel):
             subfolder = library.library_folder(local, self.main.library_panel.directory)
         if subfolder is None:
             subfolder = self.folder_filter.target()
+        return self.subfolder_dir(subfolder)
+
+    def subfolder_dir(self, subfolder: str) -> str:
+        """The phone folder for *subfolder* ("" = the sound folder itself), spelled the way the
+        phone already spells any part of it ("cartoons" rather than "Cartoons")."""
         if not subfolder:
             return self.remote_dir
-        # Use the phone's own spelling if it already has this folder as "cartoons" or so.
-        known = {adb.name_key(f.subfolder): f.subfolder for f in self.all_files if f.subfolder}
-        return f"{self.remote_dir}/{known.get(adb.name_key(subfolder), subfolder)}"
+        known: dict[str, str] = {}
+        for f in self.all_files:
+            levels = f.subfolder.split("/") if f.subfolder else []
+            for i in range(1, len(levels) + 1):
+                known.setdefault(adb.name_key("/".join(levels[:i])), "/".join(levels[:i]))
+        parts = subfolder.split("/")
+        spelled = [
+            known[key].split("/")[i]
+            if (key := adb.name_key("/".join(parts[: i + 1]))) in known
+            else part
+            for i, part in enumerate(parts)
+        ]
+        return f"{self.remote_dir}/{'/'.join(spelled)}"
 
     def names_in(self, remote_dir: str) -> set[str]:
         """Names (as adb.name_key) of the files known to be in *remote_dir*."""
@@ -416,24 +444,43 @@ class FolderPanel(PhonePanel):
         )
         self.upload_paths(paths)
 
+    def upload_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "Upload a folder of sounds", str(DEFAULT_LIBRARY)
+        )
+        if path:
+            self.upload_paths([path])
+
     def upload_paths(self, paths: list[str]) -> None:
+        """Upload files, folders and zip files. Loose files go into the folder shown (or their
+        PC library folder); a folder or zip becomes a folder of the same name inside the one
+        shown, keeping its subfolders."""
         dev = self.main.device()
         if not dev or not paths or self._busy:
             return
-        local = [Path(p) for p in paths]
-        skipped = [p.name for p in local if p.suffix.lower() not in AUDIO_EXTENSIONS]
-        local = [p for p in local if p.suffix.lower() in AUDIO_EXTENSIONS]
-        if skipped:
-            _message(
-                self, "Not audio", "Skipping files that aren't audio:\n\n" + "\n".join(skipped)
-            )
-        if not local:
+        found = incoming.find(paths, AUDIO_EXTENSIONS)
+        if found.skipped:
+            _message(self, "Not audio", "Skipping these:\n\n" + summarize(found.skipped))
+        if not found.sources:
             return
-        targets = [(p, self.target_dir(p)) for p in local]
+        shown_folder = self.folder_filter.target()
+        targets: list[tuple[incoming.Source, str, str]] = []  # (sound, phone folder, name)
+        batch: dict[str, set[str]] = {}  # names this upload gives each phone folder
+        for source in found.sources:
+            if source.loose:
+                remote_dir = self.target_dir(source.path)
+            else:
+                remote_dir = self.subfolder_dir(incoming.join_folder(shown_folder, source.folder))
+            used = batch.setdefault(adb.name_key(remote_dir), set())
+            name = source.name
+            if adb.name_key(name) in used:  # two of them would land on the same name
+                name = adb.unique_remote_name(name, used | self.names_in(remote_dir))
+            used.add(adb.name_key(name))
+            targets.append((source, remote_dir, name))
         clashes = [
-            p.name if d == self.remote_dir else f"{d[len(self.remote_dir) + 1 :]}/{p.name}"
-            for p, d in targets
-            if adb.name_key(p.name) in self.names_in(d)  # compared the way the phone does
+            name if d == self.remote_dir else f"{d[len(self.remote_dir) + 1 :]}/{name}"
+            for _s, d, name in targets
+            if adb.name_key(name) in self.names_in(d)  # compared the way the phone does
         ]
         if clashes:
             text = "These already exist on the phone and will be replaced:\n\n" + "\n".join(clashes)
@@ -444,41 +491,62 @@ class FolderPanel(PhonePanel):
         # sounds and contacts using the old one are moved over to it afterwards.
         replacing = {
             i: f.path
-            for i, (p, d) in enumerate(targets)
+            for i, (_s, d, name) in enumerate(targets)
             for f in self.all_files
             if adb.name_key(f.directory) == adb.name_key(d)
-            and adb.name_key(f.name) == adb.name_key(p.name)
+            and adb.name_key(f.name) == adb.name_key(name)
         }
         uploaded: list[str] = []
+        left_out: list[str] = []  # couldn't be taken out of their zip
         moved: list[str] = []
         lost: list[tuple[str, sound_links.SoundLinks]] = []
         lost_notes: list[str] = []  # journal notes saved for them, dropped once shown
         journal = self.main.journal
 
         def work():
+            with (
+                tempfile.TemporaryDirectory(
+                    prefix="asm-incoming-", ignore_cleanup_errors=True
+                ) as temp,
+                incoming.Extractor(Path(temp)) as extract,
+            ):
+                upload_all(extract)
+
+        def upload_all(extract: incoming.Extractor):
             links = _links_or_nothing(dev, list(replacing.values()))
-            for i, (p, remote_dir) in enumerate(targets):
+            for i, (source, remote_dir, name) in enumerate(targets):
                 procs.check_cancelled()  # stop between files when the app closes
-                remote = dev.push(p, remote_dir)
-                uploaded.append(p.name)
+                try:
+                    p = extract.local_file(source)
+                except incoming.Skip as exc:
+                    left_out.append(f"{incoming.clean_display(source.shown)}: {exc}")
+                    continue
+                try:
+                    if name == p.name:
+                        remote = dev.push(p, remote_dir)
+                    else:
+                        remote = dev.push(p, remote_dir, name)
+                finally:
+                    extract.discard(p)
+                uploaded.append(name)
                 old = links.get(replacing.get(i, ""))
                 if not old:
                     continue
                 # Saved first: if the app is closed or killed before this is done, the user is
                 # told on the next start what may not have been moved.
                 note = f"relink-{secrets.token_hex(8)}"
-                journal.save_note(note, _lost_links_text([(p.name, old)]))
+                journal.save_note(note, _lost_links_text([(name, old)]))
                 try:
                     result = sound_links.relink(dev, old, remote, journal)
                 except adb.AdbError as exc:
                     result = getattr(exc, "relinked", None)
                     if result is not None and result.lost:
-                        lost.append((p.name, result.lost))
-                        journal.save_note(note, _lost_links_text([(p.name, result.lost)]))
+                        lost.append((name, result.lost))
+                        journal.save_note(note, _lost_links_text([(name, result.lost)]))
                         lost_notes.append(note)  # kept until the user has seen it
                         log.warning(
                             "Not moved to a replaced sound: %s: %s",
-                            adb.display_name(p.name),
+                            adb.display_name(name),
                             result.lost.describe(),
                         )
                     else:
@@ -487,9 +555,11 @@ class FolderPanel(PhonePanel):
                         raise
                     continue
                 journal.drop_note(note)
-                moved.extend(f"{p.name}: {m}" for m in result.moved)
+                moved.extend(f"{name}: {m}" for m in result.moved)
 
         def report_links():
+            if left_out:
+                _message(self, "Upload", "These weren't uploaded:\n\n" + summarize(left_out))
             if lost:
                 _message(self, "Upload", _lost_links_text(lost))
                 for note in lost_notes:
@@ -504,7 +574,7 @@ class FolderPanel(PhonePanel):
 
         def failed(_exc):  # (the error itself is shown by run())
             if uploaded:
-                self.main.status(f"Uploaded {len(uploaded)} of {len(local)} file(s).", 0)
+                self.main.status(f"Uploaded {len(uploaded)} of {len(targets)} file(s).", 0)
             report_links()
 
         self.run(work, done, failed)
