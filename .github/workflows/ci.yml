@@ -44,6 +44,12 @@ jobs:
       - name: Tests
         run: pytest -q
 
+      # Fail if any installed dependency has a known vulnerability (PyPI advisory data).
+      - name: Dependency vulnerability check
+        run: |
+          python -m pip install pip-audit
+          pip-audit --skip-editable --progress-spinner off
+
   android:
     name: Android app build
     runs-on: ubuntu-latest  # has the Android SDK preinstalled
