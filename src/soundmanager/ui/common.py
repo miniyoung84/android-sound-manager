@@ -78,7 +78,8 @@ TOP_LEVEL = "Top level"
 
 
 class FolderFilter(QComboBox):
-    """Picks which folder a sound list shows: every folder, the top level, or one subfolder.
+    """Picks which folder a sound list shows: every folder, the top level, or one subfolder
+    (with everything in the folders inside it).
 
     folder() is None for "All folders", "" for the top level, else the subfolder ("A/B").
     """
@@ -86,21 +87,22 @@ class FolderFilter(QComboBox):
     def __init__(self):
         super().__init__()
         self.setMinimumWidth(220)
-        self.setToolTip("Show the sounds in one folder")
+        self.setToolTip("Show the sounds in one folder and the folders inside it")
         self.set_folders([])
 
     def folder(self) -> str | None:
         return self.currentData()
 
     def set_folders(self, folders: list[str]) -> None:
-        """Offer *folders*, keeping the current choice if it still exists. Emits no signal."""
+        """Offer *folders* (and the folders above them), keeping the current choice if it still
+        exists. Emits no signal."""
         current = self.currentData() if self.count() else None
         self.blockSignals(True)
         self.clear()
         self.addItem(ALL_FOLDERS, None)
         if folders:
             self.addItem(TOP_LEVEL, "")
-            for f in folders:
+            for f in with_parents(folders):
                 self.addItem(folder_label(f), f)
         i = self.findData(current) if current is not None else 0
         self.setCurrentIndex(max(i, 0))
@@ -113,6 +115,31 @@ class FolderFilter(QComboBox):
 
 def folder_label(folder: str) -> str:
     return folder.replace("/", "  ›  ")
+
+
+def _folder_sort_key(folder: str) -> list[str]:
+    # Part by part, so "A/B" stays right under "A" (a plain sort would put "A B" between them).
+    return [part.casefold() for part in folder.split("/")]
+
+
+def with_parents(folders) -> list[str]:
+    """*folders* plus every folder above them ("A/B" adds "A"), sorted as a tree."""
+    out = set()
+    for folder in folders:
+        parts = folder.split("/")
+        out.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    out.discard("")
+    return sorted(out, key=_folder_sort_key)
+
+
+def in_folder(subfolder: str, shown: str | None) -> bool:
+    """Whether a sound in *subfolder* is listed when the filter shows *shown*: None shows
+    everything, "" only the top level, and a folder also shows the folders inside it."""
+    if shown is None:
+        return True
+    if shown == "":
+        return subfolder == ""
+    return subfolder == shown or subfolder.startswith(shown + "/")
 
 
 def summarize(lines: list[str], limit: int = 12) -> str:

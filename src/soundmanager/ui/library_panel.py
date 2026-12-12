@@ -28,7 +28,15 @@ from PySide6.QtWidgets import (
 )
 
 from .. import adb, library, youtube
-from .common import TOP_LEVEL, DropTable, FolderFilter, folder_label, human_size, message
+from .common import (
+    TOP_LEVEL,
+    DropTable,
+    FolderFilter,
+    folder_label,
+    human_size,
+    in_folder,
+    message,
+)
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -220,7 +228,7 @@ class LibraryPanel(QWidget):
     def _show_items(self, select: Path | None = None) -> None:
         """Fill the table with the sounds in the folder the filter shows."""
         shown = self.folder_filter.folder()
-        items = [it for it in self.all_items if shown is None or it.folder == shown]
+        items = [it for it in self.all_items if in_folder(it.folder, shown)]
         self.items = items
         self.table.clearSelection()
         self.table.setRowCount(len(items))

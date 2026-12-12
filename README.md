@@ -119,6 +119,8 @@ Roughly in build order. Check items off as they land.
 - [x] Folders: filter by folder, make folders and move sounds between them in the library;
       sounds sent to the phone land in the folder of the same name, and the phone tabs,
       contacts, backups and the phone app all see subfolders
+- [x] Nested folders: picking a folder in a filter also shows the folders inside it, and the
+      phone app shows folders as a tree
 - [x] Keep yt-dlp up to date ("Update downloader" button; Dependabot also proposes updates)
 
 ### Milestone 4: Editor

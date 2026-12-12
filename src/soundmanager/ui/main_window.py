@@ -38,6 +38,7 @@ from .common import (
     escape,
     folder_label,
     human_size,
+    in_folder,
     message,
 )
 from .contacts_panel import ContactsPanel
@@ -195,7 +196,7 @@ class FolderPanel(PhonePanel):
     def _show_files(self) -> None:
         """Fill the table with the files in the folder the filter shows."""
         shown = self.folder_filter.folder()
-        files = [f for f in self.all_files if shown is None or f.subfolder == shown]
+        files = [f for f in self.all_files if in_folder(f.subfolder, shown)]
         self.files = files
 
         slots_by_path: dict[str, list[str]] = {}

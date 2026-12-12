@@ -733,3 +733,35 @@ def test_phone_folder_tab_shows_subfolders_and_uploads_into_the_one_shown(
         ("THEME.ogg", "/sdcard/Ringtones/Cartoons"),
         ("tone.mp3", "/sdcard/Ringtones/Cartoons"),
     ]
+
+
+def test_phone_folder_filter_offers_parent_folders_and_shows_what_is_inside(window, monkeypatch):
+    files = [
+        adb.RemoteFile("/sdcard/Ringtones/tone.mp3", 1000, 1_700_000_000),
+        adb.RemoteFile("/sdcard/Ringtones/Games/Mario/Galaxy/star.ogg", 2000, 1_700_000_000),
+        adb.RemoteFile("/sdcard/Ringtones/Games/Mario/coin.ogg", 2000, 1_700_000_000),
+        adb.RemoteFile("/sdcard/Ringtones/Games Extra/beep.ogg", 2000, 1_700_000_000),
+    ]
+    monkeypatch.setattr(
+        adb.AdbDevice, "list_dir", lambda self, d: files if d.endswith("Ringtones") else []
+    )
+    panel = window.panels[0]
+    panel.refresh()
+    assert wait_until(lambda: panel.table.rowCount() == 4 and not window.runner.busy)
+    combo = panel.folder_filter
+    # "Games" only holds a folder, but it's still offered; a folder's subfolders sit under it.
+    assert [combo.itemData(i) for i in range(combo.count())] == [
+        None,
+        "",
+        "Games",
+        "Games/Mario",
+        "Games/Mario/Galaxy",
+        "Games Extra",
+    ]
+    names = lambda: sorted(panel.table.item(r, 0).text() for r in range(panel.table.rowCount()))  # noqa: E731
+    combo.setCurrentIndex(combo.findData("Games"))
+    assert names() == ["coin.ogg", "star.ogg"]  # not "Games Extra"
+    combo.setCurrentIndex(combo.findData("Games/Mario/Galaxy"))
+    assert names() == ["star.ogg"]
+    combo.setCurrentIndex(combo.findData(""))
+    assert names() == ["tone.mp3"]

@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -67,6 +66,9 @@ import com.androidsoundmanager.app.data.CurrentDefault
 import com.androidsoundmanager.app.data.Sound
 import com.androidsoundmanager.app.data.SoundRepository
 import com.androidsoundmanager.app.data.SoundType
+import com.androidsoundmanager.app.data.TreeRow
+import com.androidsoundmanager.app.data.folderAndParents
+import com.androidsoundmanager.app.data.treeRows
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -126,7 +128,7 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
         current = def
         val wanted = selectId ?: selected?.id
         selected = wanted?.let { id -> list.firstOrNull { it.id == id } }
-        selected?.folder?.takeIf { it.isNotEmpty() }?.let { openFolders = openFolders + it }
+        selected?.let { openFolders = openFolders + folderAndParents(it.folder) }
         selectId = null
     }
     // Re-check after returning from Settings (permission) or another app (new files).
@@ -253,8 +255,8 @@ private fun SoundList(
     onSelect: (Sound) -> Unit,
 ) {
     val currentSound = current?.mediaId?.let { id -> sounds.firstOrNull { it.id == id } }
-    // The list arrives sorted: top-level sounds first, then each subfolder.
-    val groups = sounds.groupBy { it.folder }
+    // Folders nest like on the phone's storage; each opens and closes on its own.
+    val rows = treeRows(sounds, openFolders, { it.folder }) { it.id == current?.mediaId }
     LazyColumn(
         modifier,
         contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp),
@@ -272,42 +274,48 @@ private fun SoundList(
                 )
             }
         }
-        for ((folder, inFolder) in groups) {
-            val open = folder.isEmpty() || folder in openFolders
-            if (folder.isNotEmpty()) {
-                item(key = "folder:$folder") {
+        for (row in rows) {
+            val indent = Modifier.padding(start = FolderIndent * row.depth)
+            when (row) {
+                is TreeRow.Folder -> item(key = "folder:${row.path}") {
                     FolderHeader(
-                        name = folder.replace("/", " › "),
-                        count = inFolder.size,
-                        open = open,
-                        hasCurrent = inFolder.any { it.id == current?.mediaId },
-                        onClick = { onToggleFolder(folder) },
+                        name = row.name,
+                        count = row.count,
+                        open = row.open,
+                        hasCurrent = row.marked,
+                        modifier = indent,
+                        onClick = { onToggleFolder(row.path) },
                     )
                 }
-            }
-            if (open) {
-                items(inFolder, key = { it.id }) { s ->
-                    RowCard(
-                        selected = s.id == selectedId,
-                        onClick = { onSelect(s) },
-                        leading = { PlayButton(player.playing == s.uri) { player.toggle(s.uri) } },
-                        title = s.title,
-                        subtitle = formatDuration(s.durationMs),
-                        trailing = if (current?.mediaId == s.id) ({ Pill("Current") }) else null,
-                    )
+                is TreeRow.Item -> item(key = row.item.id) {
+                    val s = row.item
+                    Box(indent) {
+                        RowCard(
+                            selected = s.id == selectedId,
+                            onClick = { onSelect(s) },
+                            leading = { PlayButton(player.playing == s.uri) { player.toggle(s.uri) } },
+                            title = s.title,
+                            subtitle = formatDuration(s.durationMs),
+                            trailing = if (current?.mediaId == s.id) ({ Pill("Current") }) else null,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-/** A subfolder's title row: tap to show or hide the sounds in it. */
+/** How far each folder level is pushed in. */
+private val FolderIndent = 20.dp
+
+/** A folder's title row: tap to show or hide what's in it. [count] includes its subfolders. */
 @Composable
 private fun FolderHeader(
     name: String,
     count: Int,
     open: Boolean,
     hasCurrent: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     Card(
@@ -317,7 +325,7 @@ private fun FolderHeader(
             containerColor = MaterialTheme.colorScheme.secondaryContainer,
             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
         ),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Row(
             Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
