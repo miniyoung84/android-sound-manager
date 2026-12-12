@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import secrets
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -46,6 +48,8 @@ from .library_panel import LibraryPanel
 from .tasks import TaskRunner
 from .wifi_dialog import WifiDialog
 
+log = logging.getLogger(__name__)
+
 AUDIO_FILTER = "Audio files (" + " ".join(f"*{e}" for e in AUDIO_EXTENSIONS) + ");;All files (*)"
 DEFAULT_LIBRARY = library.DEFAULT_LIBRARY
 DEVICE_POLL_MS = 2500
@@ -88,9 +92,9 @@ def _lost_links_text(lost: list[tuple[str, sound_links.SoundLinks]]) -> str:
     """Explain which defaults/contacts couldn't be moved to a replaced sound."""
     lines = [f"  {adb.display_name(name)}: {links.describe()}" for name, links in lost]
     return (
-        "These may not have been moved to the new version of the sound (the phone disconnected "
-        "or hadn't finished cataloguing it). Any that weren't now use the phone's default "
-        "sound; set them again to fix that:\n\n" + "\n".join(lines)
+        "These may not have been moved to the new version of the sound (the phone disconnected, "
+        "the app was closed, or the phone hadn't finished cataloguing it). Any that weren't now "
+        "use the phone's default sound; set them again to fix that:\n\n" + "\n".join(lines)
     )
 
 
@@ -216,7 +220,7 @@ class FolderPanel(PhonePanel):
         parts = []
         for key, d in defaults.items():
             prefix = "" if len(keys) == 1 else f"{_slot_label(key, keys)}: "
-            parts.append(f"{prefix}<b>{escape(d.title)}</b>")
+            parts.append(f"{prefix}<b>{escape(adb.display_name(d.title))}</b>")
         text = f"Current {self.sound_name}: " + "  ·  ".join(parts) if parts else ""
         self.current_label.setText(text)
         self.folder_filter.set_folders(sorted({f.subfolder for f in files} - {""}, key=str.lower))
@@ -241,7 +245,8 @@ class FolderPanel(PhonePanel):
             when = datetime.fromtimestamp(f.mtime).strftime("%Y-%m-%d %H:%M")
             slots = slots_by_path.get(phone_sounds.to_storage_path(f.path), [])
             marker = ("★ " + ", ".join(slots)) if slots else ""
-            values = (f.name, folder_label(f.subfolder), marker, human_size(f.size), when)
+            name = adb.display_name(f.name)  # so it can't pass for another name
+            values = (name, folder_label(f.subfolder), marker, human_size(f.size), when)
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if slots:
@@ -279,7 +284,7 @@ class FolderPanel(PhonePanel):
         if len(selected) != 1 or not self.keys:
             self.set_menu.addAction("Select one sound in the list first").setEnabled(False)
             return
-        name = selected[0].name
+        name = adb.display_name(selected[0].name)
         if len(self.keys) == 1:
             self.set_menu.addAction(
                 f"Use “{name}” as {self.sound_name}…",
@@ -302,8 +307,9 @@ class FolderPanel(PhonePanel):
         """Lines like `SIM 1:  old  →  new` for a confirmation dialog."""
         lines = []
         for k in keys:
-            old = self.defaults[k].title if k in self.defaults else "?"
-            lines.append(f"  {_slot_label(k, self.keys)}:  {old}  →  {new_name}")
+            old = adb.display_name(self.defaults[k].title) if k in self.defaults else "?"
+            new = adb.display_name(new_name)
+            lines.append(f"  {_slot_label(k, self.keys)}:  {old}  →  {new}")
         return "\n".join(lines)
 
     def set_default(self, keys: list[str]) -> None:
@@ -375,7 +381,7 @@ class FolderPanel(PhonePanel):
             where = ""
             if len(self.keys) > 1:
                 where = " (" + ", ".join(_slot_label(k, self.keys) for k in keys) + ")"
-            name = PurePosixPath(chosen[0]).name
+            name = adb.display_name(PurePosixPath(chosen[0]).name)
             self.main.status(f"{self.sound_name.capitalize()}{where} set to {name}.")
             self.refresh()
 
@@ -446,6 +452,7 @@ class FolderPanel(PhonePanel):
         uploaded: list[str] = []
         moved: list[str] = []
         lost: list[tuple[str, sound_links.SoundLinks]] = []
+        lost_notes: list[str] = []  # journal notes saved for them, dropped once shown
         journal = self.main.journal
 
         def work():
@@ -457,20 +464,36 @@ class FolderPanel(PhonePanel):
                 old = links.get(replacing.get(i, ""))
                 if not old:
                     continue
+                # Saved first: if the app is closed or killed before this is done, the user is
+                # told on the next start what may not have been moved.
+                note = f"relink-{secrets.token_hex(8)}"
+                journal.save_note(note, _lost_links_text([(p.name, old)]))
                 try:
                     result = sound_links.relink(dev, old, remote, journal)
                 except adb.AdbError as exc:
                     result = getattr(exc, "relinked", None)
                     if result is not None and result.lost:
                         lost.append((p.name, result.lost))
+                        journal.save_note(note, _lost_links_text([(p.name, result.lost)]))
+                        lost_notes.append(note)  # kept until the user has seen it
+                        log.warning(
+                            "Not moved to a replaced sound: %s: %s",
+                            adb.display_name(p.name),
+                            result.lost.describe(),
+                        )
+                    else:
+                        journal.drop_note(note)
                     if adb.is_disconnect_error(exc):
                         raise
                     continue
+                journal.drop_note(note)
                 moved.extend(f"{p.name}: {m}" for m in result.moved)
 
         def report_links():
             if lost:
                 _message(self, "Upload", _lost_links_text(lost))
+                for note in lost_notes:
+                    journal.drop_note(note)
             elif moved:
                 self.main.status("Moved to the new version: " + "; ".join(moved) + ".", 15000)
 
@@ -632,6 +655,13 @@ class MainWindow(QMainWindow):
         self._close_timer = QTimer(self)  # while closing: waits for the current step to end
         self.poll_timer.start(DEVICE_POLL_MS)
         self._poll_devices()
+
+        # Notes from the last run that it ended before showing (see Journal.save_note).
+        if saved := self.journal.take_saved_notes():
+            log.warning("Notes left from the last run:\n%s", "\n\n".join(saved))
+            QTimer.singleShot(
+                0, lambda: _message(self, "Not finished last time", "\n\n".join(saved))
+            )
 
     # ------------------------------------------------------------------ helpers
 

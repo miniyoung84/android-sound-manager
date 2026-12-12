@@ -18,6 +18,8 @@ import contextlib
 import re
 import shlex
 import time
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -27,6 +29,7 @@ from .adb import (
     AdbDevice,
     AdbError,
     is_in_sound_folder,
+    output_lines,
     to_storage_path,
 )
 from .journal import Journal
@@ -42,7 +45,11 @@ COMPANION_SUFFIXES = ("_CONSTANT_PATH", "_set")
 
 MEDIA_URI = "content://media/external/audio/media"
 INTERNAL_MEDIA_URI = "content://media/internal/audio/media"
-_ROW = re.compile(r"^Row: \d+ _id=(\d+), title=(.*), _data=(.*)$")
+# The columns read from MediaStore. The title (from the file's tags, so anyone's to choose) is
+# last: it is read as the rest of the line, so nothing in it can pass for the ID or the path.
+MEDIA_PROJECTION = "_id:_data:title"
+_ROW = re.compile(r"^Row: [0-9]+ _id=([0-9]+), _data=(.*)$")
+_TITLE_SEP = ", title="
 
 
 @dataclass(frozen=True)
@@ -68,13 +75,40 @@ def sql_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def parse_media_rows(output: str) -> list[MediaItem]:
+def parse_media_rows(output: str, known_path: str | None = None) -> list[MediaItem]:
+    """Rows of a `content query` with MEDIA_PROJECTION.
+
+    Each row is one line, split at "\\n" only (see adb.output_lines). A title with a line break
+    in it can still add a made-up row after its own, so callers looking for one item use
+    single_row(). The path ends at the first ", title=" unless it is *known_path* (the path
+    the query asked for), which may contain one.
+    """
     items = []
-    for line in output.splitlines():
-        m = _ROW.match(line.strip())
-        if m:
-            items.append(MediaItem(int(m.group(1)), m.group(2), m.group(3)))
+    for line in output_lines(output):
+        m = _ROW.match(line)
+        if not m:
+            continue
+        rest = m.group(2)
+        if known_path is not None and rest.startswith(known_path + _TITLE_SEP):
+            path, title = known_path, rest[len(known_path) + len(_TITLE_SEP) :]
+        else:
+            path, sep, title = rest.partition(_TITLE_SEP)
+            if not sep:
+                continue
+        items.append(MediaItem(int(m.group(1)), title, path))
     return items
+
+
+def single_row(rows: list[MediaItem]) -> MediaItem | None:
+    """The only row in *rows*, or None if there are none or several (a title can add made-up
+    rows, so more than one match can't be trusted)."""
+    return rows[0] if len(rows) == 1 else None
+
+
+def unique_rows(rows: list[MediaItem]) -> dict[int, MediaItem]:
+    """Rows by ID, leaving out any ID that shows up more than once (see single_row)."""
+    count = Counter(r.id for r in rows)
+    return {r.id: r for r in rows if count[r.id] == 1}
 
 
 def build_sound_uri(user_id: int, media_id: int, title: str) -> str:
@@ -130,21 +164,25 @@ def current_user(dev: AdbDevice) -> int:
 
 
 def media_for_path(dev: AdbDevice, remote_path: str) -> MediaItem | None:
-    """The MediaStore entry for a file, or None if the phone hasn't catalogued it."""
+    """The MediaStore entry for a file, or None if the phone hasn't catalogued it (or its
+    answer is ambiguous)."""
     storage_path = to_storage_path(remote_path)
     where = f"_data={sql_quote(storage_path)}"
     cmd = (
-        f"content query --uri {MEDIA_URI} --projection _id:title:_data --where {shlex.quote(where)}"
+        f"content query --uri {MEDIA_URI} --projection {MEDIA_PROJECTION} "
+        f"--where {shlex.quote(where)}"
     )
-    rows = [r for r in parse_media_rows(dev.shell(cmd)) if r.path == storage_path]
-    return rows[0] if rows else None
+    rows = parse_media_rows(dev.shell(cmd), known_path=storage_path)
+    return single_row([r for r in rows if r.path == storage_path])
 
 
 def media_by_id(dev: AdbDevice, media_id: int) -> MediaItem | None:
-    """The shared-storage MediaStore entry with this ID, or None if there is none."""
-    out = dev.shell(f"content query --uri {MEDIA_URI}/{int(media_id)} --projection _id:title:_data")
-    rows = [r for r in parse_media_rows(out) if r.id == int(media_id)]
-    return rows[0] if rows else None
+    """The shared-storage MediaStore entry with this ID, or None if there is none (or the
+    phone's answer is ambiguous)."""
+    out = dev.shell(
+        f"content query --uri {MEDIA_URI}/{int(media_id)} --projection {MEDIA_PROJECTION}"
+    )
+    return single_row([r for r in parse_media_rows(out) if r.id == int(media_id)])
 
 
 def find_media(dev: AdbDevice, remote_path: str, wait: float = 5.0) -> MediaItem:
@@ -164,41 +202,73 @@ def available_keys(dev: AdbDevice, sound: str) -> list[str]:
     return [keys[0], *(k for k in keys[1:] if _settings_get(dev, k) is not None)]
 
 
-# A sound in shared storage, as stored in settings and contacts: content://media/external/...,
-# optionally for a user (content://0@media/...) or naming the primary volume (external_primary).
-_EXTERNAL_ID = re.compile(
-    r"^content://(?:\d+@)?media/external(?:_primary)?/audio/media/(\d+)(?:[?#]|$)"
+# A sound as stored in settings and contacts: content://media/external/... (shared storage,
+# also written for the primary volume as external_primary) or content://media/internal/...
+# (built-in sounds), optionally for a user (content://0@media/...).
+_MEDIA_REF = re.compile(
+    r"^content://(?:([0-9]+)@)?media/(external(?:_primary)?|internal)/audio/media/([0-9]+)"
+    r"(?:[?#]|$)"
 )
-_INTERNAL_ID = re.compile(r"^content://(?:\d+@)?media/internal/audio/media/(\d+)(?:[?#]|$)")
+_USER_PREFIX = re.compile(r"^content://[0-9]+@")
 
 
-def external_media_id(uri: str | None) -> int | None:
-    """The MediaStore ID of a shared-storage sound URI, else None (built-in sound, other)."""
-    m = _EXTERNAL_ID.match(uri or "")
-    return int(m.group(1)) if m else None
+def media_ref(uri: str | None, user: int) -> tuple[str, int] | None:
+    """("external" or "internal", MediaStore ID) of a sound URI, else None.
+
+    A URI for another user (content://10@media/...: another profile, such as a work profile)
+    names an entry in that user's catalogue, not this one's, so it counts as unknown here.
+    *user* is the phone's current user (see uri_user).
+    """
+    m = _MEDIA_REF.match(uri or "")
+    if not m or (m.group(1) is not None and int(m.group(1)) != user):
+        return None
+    return ("internal" if m.group(2) == "internal" else "external"), int(m.group(3))
+
+
+def external_media_id(uri: str | None, user: int) -> int | None:
+    """The MediaStore ID of a shared-storage sound URI, else None (built-in sound, another
+    user's sound, anything else). *user* is the phone's current user (see uri_user)."""
+    ref = media_ref(uri, user)
+    return ref[1] if ref and ref[0] == "external" else None
+
+
+def names_user(uri: str | None) -> bool:
+    """True if *uri* says which user it is for (content://0@media/...)."""
+    return _USER_PREFIX.match(uri or "") is not None
+
+
+def uri_user(dev: AdbDevice, uris: Iterable[str | None]) -> int:
+    """The user ID to check *uris* against (media_ref): the phone's current user. The phone is
+    only asked if one of them names a user; otherwise the number doesn't matter."""
+    return current_user(dev) if any(names_user(u) for u in uris) else 0
 
 
 def get_default(dev: AdbDevice, key: str) -> DefaultSound:
+    """The current default for *key*. Its `path` is the file in shared storage it plays, if
+    that is known; None for silence, built-in sounds and anything else (another app's sound,
+    another user's)."""
     _check_key(key)
     uri = _settings_get(dev, key)
     sound = parse_default(key, uri, _settings_get(dev, key + "_CONSTANT_PATH"))
-    if (media_id := external_media_id(uri)) is not None:
+    ref = media_ref(uri, uri_user(dev, [uri]))
+    if ref is not None and ref[0] == "external":
         # The setting itself names the file by its MediaStore ID, and that is what the phone
         # plays. Samsung's *_CONSTANT_PATH can be stale (apps that set a default usually write
         # only the main key), so it is used only when the ID no longer resolves.
-        item = media_by_id(dev, media_id)
+        item = media_by_id(dev, ref[1])
         if item is not None:
             title = parse_default(key, uri, None).title or item.title
             sound = DefaultSound(key, uri, title, item.path)
-    elif uri and (m := _INTERNAL_ID.match(uri)):
-        # A built-in sound, whatever a leftover *_CONSTANT_PATH says.
+    else:
+        # Silent, a built-in sound or something else: whatever a leftover *_CONSTANT_PATH says,
+        # no file in shared storage is playing.
         title = parse_default(key, uri, None).title
-        if not title:
+        if ref is not None and not title:  # a built-in sound
             out = dev.shell(
-                f"content query --uri {INTERNAL_MEDIA_URI}/{int(m.group(1))} "
-                "--projection _id:title:_data"
+                f"content query --uri {INTERNAL_MEDIA_URI}/{ref[1]} --projection {MEDIA_PROJECTION}"
             )
-            title = next((r.title for r in parse_media_rows(out)), "")
+            row = single_row([r for r in parse_media_rows(out) if r.id == ref[1]])
+            title = row.title if row else ""
         sound = DefaultSound(key, uri, title, None)
     if not sound.title:
         sound = DefaultSound(key, uri, uri or "(silent)", sound.path)
@@ -270,7 +340,7 @@ def repair_titles(dev: AdbDevice) -> int:
         prefix = to_storage_path(folder) + "/"
         where = f"_data LIKE {sql_quote(prefix + '%')} AND title LIKE '.%'"
         out = dev.shell(
-            f"content query --uri {MEDIA_URI} --projection _id:title:_data "
+            f"content query --uri {MEDIA_URI} --projection {MEDIA_PROJECTION} "
             f"--where {shlex.quote(where)}"
         )
         for row in parse_media_rows(out):

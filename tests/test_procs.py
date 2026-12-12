@@ -128,3 +128,22 @@ def test_check_cancelled_only_inside_a_cancelled_scope():
         with pytest.raises(procs.Cancelled):
             procs.check_cancelled()
     procs.check_cancelled()  # the scope ended
+
+
+def test_kill_tree_runs_windows_own_taskkill(monkeypatch):
+    """Never a bare "taskkill", which Windows could find in the current folder first."""
+    calls = []
+    monkeypatch.setattr(procs.os, "name", "nt")
+    monkeypatch.setenv("SYSTEMROOT", r"D:\WinRoot")
+    monkeypatch.setattr(procs.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+
+    class Proc:
+        pid = 1234
+
+        def kill(self):
+            pass
+
+    procs.kill_tree(Proc())
+    assert calls == [
+        [os.path.join(r"D:\WinRoot", "System32", "taskkill.exe"), "/T", "/F", "/PID", "1234"]
+    ]

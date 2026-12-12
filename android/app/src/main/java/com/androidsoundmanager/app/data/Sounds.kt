@@ -8,6 +8,7 @@ import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Process
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -64,19 +65,34 @@ fun subfolderOf(relativePath: String, typeFolder: String): String? {
 /** A MediaStore audio item: its ID and whether it's on the phone's built-in (system) volume. */
 data class MediaRef(val id: Long, val internal: Boolean)
 
+/** Android gives each user (the owner, a work profile, ...) this many app IDs. */
+private const val PER_USER_RANGE = 100_000
+
+/** The Android user (profile) this app runs as: 0 for the phone's owner. */
+fun myUserId(): Int = Process.myUid() / PER_USER_RANGE
+
 /**
  * The MediaStore item a ringtone link points at, however it's written:
  * "content://media/external/audio/media/123", with a "0@" user prefix, on "external_primary"
  * (or another external volume, which share one set of IDs), with a query string, or as a
  * "/file/123" link. Null for anything else (settings links, files, other apps' providers).
+ *
+ * A link with another user's prefix ("10@" from a work profile, say) names an item in that
+ * user's catalogue, not ours, so it is null too. [userId] is this app's user, see [myUserId].
  */
-fun mediaRefOf(uri: String?): MediaRef? {
+fun mediaRefOf(uri: String?, userId: Int): MediaRef? {
     if (uri == null) return null
     val prefix = "content://"
     if (!uri.startsWith(prefix, ignoreCase = true)) return null
     val rest = uri.substring(prefix.length).substringBefore('#').substringBefore('?')
-    val authority = rest.substringBefore('/').substringAfterLast('@')
-    if (!authority.equals("media", ignoreCase = true)) return null
+    val authority = rest.substringBefore('/')
+    val host = authority.substringAfter('@')
+    if (!host.equals("media", ignoreCase = true)) return null
+    if (host.length != authority.length) {
+        val user = authority.substringBefore('@')
+        if (user.isEmpty() || user.length > 9 || !user.all { it in '0'..'9' }) return null
+        if (user.toInt() != userId) return null
+    }
     val path = rest.substringAfter('/', "").split('/').filter { it.isNotEmpty() }
     val volume = path.firstOrNull()?.lowercase() ?: return null
     val idText = when {
@@ -88,9 +104,12 @@ fun mediaRefOf(uri: String?): MediaRef? {
     return MediaRef(id, internal = volume == "internal")
 }
 
-/** Which of [sounds] (all on external storage) a contact's or default ringtone link is. */
-fun soundForRingtone(uri: String?, sounds: List<Sound>): Sound? {
-    val ref = mediaRefOf(uri)?.takeIf { !it.internal } ?: return null
+/**
+ * Which of [sounds] (all on external storage) a contact's or default ringtone link is.
+ * [userId] is this app's user, see [myUserId].
+ */
+fun soundForRingtone(uri: String?, sounds: List<Sound>, userId: Int): Sound? {
+    val ref = mediaRefOf(uri, userId)?.takeIf { !it.internal } ?: return null
     return sounds.firstOrNull { it.id == ref.id }
 }
 
@@ -160,7 +179,7 @@ class SoundRepository(private val context: Context) {
             ?: return CurrentDefault("Silent", null)
         val title = runCatching { RingtoneManager.getRingtone(context, uri)?.getTitle(context) }
             .getOrNull() ?: "Unknown"
-        val mediaId = mediaRefOf(uri.toString())?.takeIf { !it.internal }?.id
+        val mediaId = mediaRefOf(uri.toString(), myUserId())?.takeIf { !it.internal }?.id
         return CurrentDefault(title, mediaId)
     }
 

@@ -34,7 +34,7 @@ def test_is_in_sound_folder_allows_plain_subfolders_only():
 
 
 def test_parse_media_rows_keeps_commas_in_titles():
-    out = f"Row: 0 _id=42, title={TONE.title}, _data={TONE.path}\n"
+    out = f"Row: 0 _id=42, _data={TONE.path}, title={TONE.title}\n"
     assert ps.parse_media_rows(out) == [TONE]
     assert ps.parse_media_rows("No result found.") == []
 
@@ -328,3 +328,95 @@ def test_get_default_built_in_sound_ignores_a_leftover_path():
     )
     d = ps.get_default(phone, "ringtone")
     assert d.path is None and d.title == "Bell"
+
+
+# --------------------------------------------------------------------------- forged rows
+
+
+def test_title_is_read_last_so_it_cannot_fake_the_path():
+    out = "Row: 0 _id=42, _data=/storage/emulated/0/Ringtones/a.mp3, title=x, _data=/evil\n"
+    assert ps.parse_media_rows(out) == [
+        ps.MediaItem(42, "x, _data=/evil", "/storage/emulated/0/Ringtones/a.mp3")
+    ]
+    # A path with ", title=" in it is read in full when it is the path asked for.
+    path = "/storage/emulated/0/Ringtones/a, title=b.mp3"
+    out = f"Row: 0 _id=42, _data={path}, title=t\n"
+    assert ps.parse_media_rows(out, known_path=path) == [ps.MediaItem(42, "t", path)]
+
+
+@pytest.mark.parametrize("brk", ["\u2028", "\r", "\x85", "\x0b", "\x1e"])
+def test_line_separators_in_a_title_do_not_add_rows(brk):
+    target = "/storage/emulated/0/Ringtones/second.ogg"
+    out = f"Row: 0 _id=42, _data={TONE.path}, title=x{brk}Row: 1 _id=99, _data={target}, title=y\n"
+    rows = ps.parse_media_rows(out)
+    assert [r.id for r in rows] == [42] and rows[0].path == TONE.path
+
+
+def test_a_forged_row_in_a_title_makes_the_lookup_fail_not_lie():
+    # The file's tags can say anything, a newline included. Its own row comes first; a made-up
+    # second row for the same path (or ID) makes the answer ambiguous, so it isn't trusted.
+    forged = ps.MediaItem(42, f"x\nRow: 1 _id=99, _data={TONE.path}, title=y", TONE.path)
+    phone = FakePhone(media=[forged])
+    assert ps.media_for_path(phone, "/sdcard/Ringtones/My Tone, v2.mp3") is None
+    forged = ps.MediaItem(42, f"x\nRow: 1 _id=42, _data={OTHER.path}, title=y", TONE.path)
+    phone = FakePhone(media=[forged])
+    assert ps.media_by_id(phone, 42) is None
+
+    # Without the forgery the same file is found.
+    phone = FakePhone(media=[TONE])
+    assert ps.media_for_path(phone, "/sdcard/Ringtones/My Tone, v2.mp3") == TONE
+    assert ps.media_by_id(phone, 42) == TONE
+
+
+# --------------------------------------------------------------------------- users
+
+
+def test_media_uris_of_another_user_are_not_ours():
+    assert ps.external_media_id("content://media/external/audio/media/42", 0) == 42
+    assert ps.external_media_id("content://0@media/external/audio/media/42?title=x", 0) == 42
+    assert ps.external_media_id("content://10@media/external/audio/media/42", 10) == 42
+    assert ps.external_media_id("content://10@media/external/audio/media/42", 0) is None
+    assert ps.external_media_id("content://0@media/external/audio/media/42", 10) is None
+    assert ps.external_media_id("content://media/internal/audio/media/7", 0) is None
+    assert ps.external_media_id("content://\u0661@media/external/audio/media/42", 1) is None
+    assert ps.external_media_id("content://media/external/audio/media/\u0664\u0662", 0) is None
+    assert ps.media_ref("content://0@media/internal/audio/media/7", 0) == ("internal", 7)
+    assert ps.media_ref("content://5@media/internal/audio/media/7", 0) is None
+
+
+def test_the_phone_is_asked_for_its_user_only_when_a_uri_names_one():
+    phone = FakePhone()
+    assert ps.uri_user(phone, ["content://media/external/audio/media/1", None]) == 0
+    assert phone.commands == []
+    assert ps.uri_user(phone, ["content://0@media/external/audio/media/1"]) == 0
+    assert phone.commands == [["am", "get-current-user"]]
+
+
+def test_get_default_of_another_user_names_no_file_of_ours():
+    phone = FakePhone(
+        settings={
+            "ringtone": "content://10@media/external/audio/media/42",
+            "ringtone_CONSTANT_PATH": ps.build_constant_path(TONE.path),
+        },
+        media=[TONE],
+    )
+    assert ps.get_default(phone, "ringtone").path is None
+
+
+def test_silent_default_names_no_file_whatever_samsung_kept():
+    phone = FakePhone(settings={"ringtone_CONSTANT_PATH": ps.build_constant_path(TONE.path)})
+    phone.settings.pop("ringtone", None)
+    d = ps.get_default(phone, "ringtone")
+    assert (d.title, d.path) == ("(silent)", None)
+
+
+def test_saved_notes_survive_until_dropped_or_shown(journal):
+    journal.save_note("a", "first")
+    journal.save_note("b", "second")
+    journal.save_note("a", "first, updated")
+    journal.drop_note("b")
+    assert Journal(journal.directory).take_saved_notes() == ["first, updated"]  # a new run
+    assert journal.take_saved_notes() == []
+    (journal.directory / "notes.json").write_text("[1, 2]", encoding="utf-8")  # corrupt
+    assert journal.take_saved_notes() == []
+    assert not (journal.directory / "notes.json").exists()

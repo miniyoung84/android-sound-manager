@@ -12,13 +12,17 @@ import shlex
 from collections import Counter
 from dataclasses import dataclass
 
-from .adb import AdbDevice, AdbError, is_in_sound_folder
+from .adb import AdbDevice, AdbError, is_in_sound_folder, output_lines
 from .phone_sounds import (
     INTERNAL_MEDIA_URI,
+    MEDIA_PROJECTION,
     MEDIA_URI,
     external_media_id,
     find_media,
+    media_ref,
     parse_media_rows,
+    unique_rows,
+    uri_user,
 )
 
 CONTACTS_URI = "content://com.android.contacts/contacts"
@@ -29,9 +33,6 @@ _ROW = re.compile(
     r"^Row: (\d+) _id=(\d+), has_phone_number=(\w*), custom_ringtone=(.*?), display_name=(.*)$"
 )
 _ID_ROW = re.compile(r"^Row: \d+ _id=(\d+)$")
-_MEDIA_URI_RE = re.compile(
-    r"^content://(?:\d+@)?media/(external|internal)(?:_primary)?/audio/media/(\d+)"
-)
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ def _null(value: str) -> str | None:
 def _rows(output: str) -> list[tuple[int, Contact]]:
     """(row number, contact) for each line that looks like a row, in output order."""
     rows = []
-    for line in output.splitlines():
+    for line in output_lines(output):  # "\n" only: a name may hold other line breaks
         m = _ROW.match(line.strip())
         if m:
             contact = Contact(
@@ -85,7 +86,7 @@ def parse_contacts(output: str, ids: list[int] | None = None) -> list[Contact]:
 
 def _contact_ids(dev: AdbDevice) -> list[int]:
     out = dev.shell(f"content query --uri {CONTACTS_URI} --projection _id")
-    return [int(m.group(1)) for line in out.splitlines() if (m := _ID_ROW.match(line.strip()))]
+    return [int(m.group(1)) for line in output_lines(out) if (m := _ID_ROW.match(line.strip()))]
 
 
 def _read_contact(dev: AdbDevice, contact_id: int) -> Contact | None:
@@ -94,7 +95,7 @@ def _read_contact(dev: AdbDevice, contact_id: int) -> Contact | None:
     out = dev.shell(
         f"content query --uri {CONTACTS_URI}/{int(contact_id)} --projection {_PROJECTION}"
     )
-    rows = _rows(out.strip().split("\n", 1)[0])
+    rows = _rows(output_lines(out.strip())[0])
     return rows[0][1] if rows and rows[0][1].id == int(contact_id) else None
 
 
@@ -119,16 +120,17 @@ def get_contact_ringtone(dev: AdbDevice, contact_id: int) -> str | None:
 
 def contacts_using(dev: AdbDevice, media_id: int) -> list[int]:
     """IDs of the contacts whose ringtone is the shared-storage sound with this MediaStore ID."""
-    return sorted(
-        c.id for c in list_contacts(dev) if external_media_id(c.ringtone) == int(media_id)
-    )
+    contacts = list_contacts(dev)
+    user = uri_user(dev, [c.ringtone for c in contacts])
+    return sorted(c.id for c in contacts if external_media_id(c.ringtone, user) == int(media_id))
 
 
 def repoint_ringtone(dev: AdbDevice, contact_id: int, old_id: int, new_id: int) -> bool:
     """Move a contact's ringtone from the sound with MediaStore ID *old_id* to *new_id* (the
     same file after it was replaced). Only if it still points at *old_id*, so a change made
     meanwhile is never overwritten. One atomic write. Returns True if it was changed."""
-    if external_media_id(get_contact_ringtone(dev, contact_id)) != int(old_id):
+    current = get_contact_ringtone(dev, contact_id)
+    if external_media_id(current, uri_user(dev, [current])) != int(old_id):
         return False
     _write_ringtone(dev, contact_id, ringtone_uri(new_id))
     return True
@@ -141,10 +143,12 @@ def ringtone_uri(media_id: int) -> str:
 
 def describe_ringtones(dev: AdbDevice, uris: set[str]) -> dict[str, str]:
     """Map ringtone URIs to file names (shared storage) or titles (built-in sounds)."""
+    user = uri_user(dev, uris)
+    refs = {uri: media_ref(uri, user) for uri in uris}
     ids: dict[str, set[int]] = {"external": set(), "internal": set()}
-    for uri in uris:
-        if m := _MEDIA_URI_RE.match(uri):
-            ids[m.group(1)].add(int(m.group(2)))
+    for ref in refs.values():
+        if ref is not None:
+            ids[ref[0]].add(ref[1])
 
     found: dict[tuple[str, int], str] = {}
     for volume, base in (("external", MEDIA_URI), ("internal", INTERNAL_MEDIA_URI)):
@@ -152,18 +156,17 @@ def describe_ringtones(dev: AdbDevice, uris: set[str]) -> dict[str, str]:
             continue
         where = "_id IN (" + ",".join(str(i) for i in sorted(ids[volume])) + ")"
         out = dev.shell(
-            f"content query --uri {base} --projection _id:title:_data --where {shlex.quote(where)}"
+            f"content query --uri {base} --projection {MEDIA_PROJECTION} "
+            f"--where {shlex.quote(where)}"
         )
-        for row in parse_media_rows(out):
+        for row in unique_rows(parse_media_rows(out)).values():
             label = row.path.rsplit("/", 1)[-1] if volume == "external" else row.title
             found[(volume, row.id)] = label
 
-    names = {}
-    for uri in uris:
-        m = _MEDIA_URI_RE.match(uri)
-        key = (m.group(1), int(m.group(2))) if m else None
-        names[uri] = found.get(key, "(missing sound file)") if key else "(unknown sound)"
-    return names
+    return {
+        uri: found.get(ref, "(missing sound file)") if ref else "(unknown sound)"
+        for uri, ref in refs.items()
+    }
 
 
 def ringtone_paths(dev: AdbDevice, uris: set[str]) -> dict[str, str]:
@@ -171,17 +174,20 @@ def ringtone_paths(dev: AdbDevice, uris: set[str]) -> dict[str, str]:
 
     Built-in sounds and missing files are left out.
     """
+    user = uri_user(dev, uris)
     ids: dict[int, list[str]] = {}
     for uri in uris:
-        if (m := _MEDIA_URI_RE.match(uri)) and m.group(1) == "external":
-            ids.setdefault(int(m.group(2)), []).append(uri)
+        if (media_id := external_media_id(uri, user)) is not None:
+            ids.setdefault(media_id, []).append(uri)
     if not ids:
         return {}
     where = "_id IN (" + ",".join(str(i) for i in sorted(ids)) + ")"
     out = dev.shell(
-        f"content query --uri {MEDIA_URI} --projection _id:title:_data --where {shlex.quote(where)}"
+        f"content query --uri {MEDIA_URI} --projection {MEDIA_PROJECTION} "
+        f"--where {shlex.quote(where)}"
     )
-    return {uri: row.path for row in parse_media_rows(out) for uri in ids.get(row.id, [])}
+    rows = unique_rows(parse_media_rows(out))
+    return {uri: row.path for row in rows.values() for uri in ids.get(row.id, [])}
 
 
 def _write_ringtone(dev: AdbDevice, contact_id: int, uri: str | None) -> None:

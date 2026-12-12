@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .adb import AdbDevice, AdbError
+from .adb import AdbDevice, AdbError, output_lines
 from .phone_contacts import describe_ringtones
 from .phone_settings import start_settings, valid_package
 
@@ -139,7 +139,7 @@ def parse_channels(dump: str, user: int = MAIN_USER) -> list[App]:
         if current.channels:
             apps.append(current)
 
-    for line in dump.splitlines():
+    for line in output_lines(dump):  # "\n" only: names may hold other line breaks
         if line.strip() == "PackagePreferences:":
             in_prefs = True
             continue
@@ -166,7 +166,7 @@ def parse_channels(dump: str, user: int = MAIN_USER) -> list[App]:
 def parse_launcher_packages(output: str) -> set[str]:
     """Packages from `cmd package query-activities --components` (one pkg/activity per line)."""
     found = set()
-    for line in output.splitlines():
+    for line in output_lines(output):
         package = line.strip().split("/", 1)[0]
         if "/" in line and valid_package(package):
             found.add(package)

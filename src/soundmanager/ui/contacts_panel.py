@@ -149,7 +149,7 @@ class ContactsPanel(PhonePanel):
         self.sound_combo.addItem(DEFAULT_LABEL, None)
         for f in sounds:
             label = f"{f.subfolder}/{f.name}" if f.subfolder else f.name
-            self.sound_combo.addItem(label, f.path)
+            self.sound_combo.addItem(adb.display_name(label), f.path)
         if current_sound is not None and (i := self.sound_combo.findData(current_sound)) >= 0:
             self.sound_combo.setCurrentIndex(i)
 
@@ -167,7 +167,7 @@ class ContactsPanel(PhonePanel):
     def _ringtone_label(self, c: phone_contacts.Contact) -> str:
         if not c.ringtone:
             return ""
-        return "♪ " + self.labels.get(c.ringtone, "(custom)")
+        return "♪ " + adb.display_name(self.labels.get(c.ringtone, "(custom)"))
 
     def _apply_filter(self) -> None:
         needle = self.search.text().strip().casefold()
@@ -278,7 +278,7 @@ class ContactsPanel(PhonePanel):
             message(self, "Pick a contact", "Select exactly one contact first.")
             return
         notif = self.main.folder_panel("Notifications")
-        sounds = [f.name for f in notif.all_files] if notif else []
+        sounds = [adb.display_name(f.name) for f in notif.all_files] if notif else []
         MessageSoundDialog(self.main, selected[0].name, sounds, self).exec()
 
 

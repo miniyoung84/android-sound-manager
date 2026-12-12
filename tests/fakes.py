@@ -110,7 +110,7 @@ class FakePhone:
             case ["content", "query", "--uri", uri, "--projection", projection, *rest]:
                 if uri.startswith(pc.CONTACTS_URI):
                     return self._query_contacts(uri, projection)
-                return self._query_media(uri, rest)
+                return self._query_media(uri, projection, rest)
             case ["content", "update", "--uri", uri, "--bind", binding]:
                 contact_id = int(uri.rsplit("/", 1)[1])
                 column, kind, value = binding.split(":", 2)
@@ -121,7 +121,7 @@ class FakePhone:
                 return ""
         raise AssertionError(f"unexpected command: {argv}")
 
-    def _query_media(self, uri, rest):
+    def _query_media(self, uri, projection, rest):
         rows = self.internal if "/internal/" in uri else self.media
         if m := re.search(r"/media/(\d+)$", uri):
             rows = [r for r in rows if r.id == int(m.group(1))]
@@ -139,8 +139,12 @@ class FakePhone:
                 raise AssertionError(f"unexpected where: {where}")
         if not rows:
             return "No result found.\n"
+        # Columns in the order asked for, like the real `content query`.
+        field = {"_id": "id", "title": "title", "_data": "path"}
+        columns = projection.split(":")
         return "".join(
-            f"Row: {i} _id={r.id}, title={r.title}, _data={r.path}\n" for i, r in enumerate(rows)
+            f"Row: {i} " + ", ".join(f"{c}={getattr(r, field[c])}" for c in columns) + "\n"
+            for i, r in enumerate(rows)
         )
 
     def _query_contacts(self, uri, projection):

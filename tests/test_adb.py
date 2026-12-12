@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from soundmanager.adb import parse_devices, parse_stat_listing
 
 
@@ -193,6 +195,7 @@ def test_list_dir_leaves_out_names_with_line_breaks():
     assert [f.name for f in dev.list_dir("/sdcard/Ringtones")] == ["ok.mp3"]
     command = dev.shell.commands[0]
     assert """! -path "$(printf '*\\n*')\"""" in command
+    assert """! -path "$(printf '*\\r*')\"""" in command
     assert command.index("! -path") < command.index("-exec")
 
 
@@ -252,3 +255,68 @@ def test_disconnect_errors_are_only_adbs_own():
     for text in not_gone:
         assert not is_disconnect_error(AdbError(text)), text
     assert not is_disconnect_error(RuntimeError("error: closed"))
+
+
+@pytest.mark.parametrize("brk", ["\u2028", "\u2029", "\r", "\x0b", "\x0c", "\x1c", "\x85"])
+def test_stat_listing_is_split_at_newlines_only(brk):
+    # str.splitlines() would also split here, reading "a.mp3<brk>b.mp3" as a file "a.mp3".
+    out = f"5|2|/sdcard/Ringtones/a.mp3{brk}b.mp3\n6|2|/sdcard/Ringtones/ok.mp3\r\n"
+    assert [f.path for f in parse_stat_listing(out)] == ["/sdcard/Ringtones/ok.mp3"]
+
+
+def test_stat_listing_drops_paths_with_control_characters():
+    out = "5|2|/sdcard/Ringtones/a\tb.mp3\n6|-3|/sdcard/Ringtones/old.mp3\n7|x|/sdcard/y.mp3\n"
+    assert [(f.name, f.mtime) for f in parse_stat_listing(out)] == [("old.mp3", -3)]
+
+
+def test_output_lines_splits_only_at_newlines():
+    from soundmanager.adb import output_lines
+
+    assert output_lines("a\rb\u2028c\r\nd\n") == ["a\rb\u2028c", "d", ""]
+
+
+def test_adb_output_keeps_a_lone_carriage_return(monkeypatch):
+    """Text mode would turn a lone "\\r" (part of a name) into a line break."""
+    import subprocess
+
+    from soundmanager import adb
+
+    monkeypatch.setattr(adb, "find_tool", lambda name: "adb")
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"a\rb\r\nc\n", stderr=b"")
+
+    monkeypatch.setattr(adb.subprocess, "run", fake_run)
+    assert adb.AdbDevice("FAKE1").shell("x") == "a\rb\r\nc\n"
+    assert not seen.get("text") and "encoding" not in seen
+
+
+def test_line_and_paragraph_separators_are_hidden_controls():
+    from soundmanager.adb import display_name, has_hidden_controls, valid_phone_file_name
+
+    for sep in ("\u2028", "\u2029", "\x85"):
+        assert has_hidden_controls(f"a{sep}b")
+        assert not valid_phone_file_name(f"tone{sep}.mp3")
+        assert display_name(f"a{sep}b") == "a\ufffdb"
+
+
+def test_invisible_formatting_is_shown_by_its_code():
+    from soundmanager.adb import display_name, valid_phone_file_name
+
+    # Allowed in names (so such a file can still be backed up), but never shown invisibly:
+    # "tone<U+200B>.mp3" must not look exactly like "tone.mp3".
+    assert valid_phone_file_name("tone\u200b.mp3")
+    assert display_name("tone\u200b.mp3") == "tone\u27e8U+200B\u27e9.mp3"
+    assert display_name("a\u00adb\u2060c\ufeff") == (
+        "a\u27e8U+00AD\u27e9b\u27e8U+2060\u27e9c\u27e8U+FEFF\u27e9"
+    )
+    assert display_name("x\U000e0041.mp3") == "x\u27e8U+E0041\u27e9.mp3"  # a tag, no emoji
+    # Left alone: joiners in emoji, the variation selector, and the tags of a flag emoji.
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+    assert display_name(family) == family
+    assert display_name("\u2764\ufe0f.mp3") == "\u2764\ufe0f.mp3"
+    assert display_name("\u0928\u094d\u200c\u0928") == "\u0928\u094d\u200c\u0928"  # ZWNJ
+    england = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+    assert display_name(f"{england} anthem.mp3") == f"{england} anthem.mp3"

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from .. import phone_apps, phone_settings
+from .. import adb, phone_apps, phone_settings
 from .common import PhonePanel
 
 if TYPE_CHECKING:
@@ -162,6 +162,7 @@ class AppSoundsPanel(PhonePanel):
             top.setData(0, ROLE, (app.package, None))
             for c in app.channels:
                 sound = "Silent" if c.sound is None else labels.get(c.sound, "Custom sound")
+                sound = adb.display_name(sound)  # a file name from the phone
                 child = QTreeWidgetItem([c.name, sound, channel_note(app, c)])
                 child.setData(0, ROLE, (app.package, c.id))
                 child.setData(1, ROLE, c.silent or app.blocked)

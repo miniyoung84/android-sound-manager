@@ -69,13 +69,20 @@ def check_cancelled() -> None:
 # --------------------------------------------------------------------------- processes
 
 
+def _taskkill() -> str:
+    """Windows' own taskkill.exe by its full path, so a program of that name in the current
+    folder or elsewhere on PATH is never run instead."""
+    root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+    return os.path.join(root, "System32", "taskkill.exe")
+
+
 def kill_tree(proc: subprocess.Popen) -> None:
     """Stop *proc* and every process it started. Never raises."""
     if os.name == "nt":
         # taskkill /T also ends the children (gradlew.bat -> java.exe, the venv launcher -> python).
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                [_taskkill(), "/T", "/F", "/PID", str(proc.pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

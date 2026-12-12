@@ -5,7 +5,13 @@ new file renamed over the old name), retires that ID, and Android quietly falls 
 phone's default sound for everything that used it. So before a delete the user is told what
 uses the file, and after a replace those settings and contacts are moved to the new file.
 
-Moving them is disconnect-safe: each default sound goes through phone_sounds.set_default
+A default sound or contact uses a file when its sound URI names the file's MediaStore ID. Only
+if that ID no longer exists (the file was replaced on the phone) does Samsung's
+*_CONSTANT_PATH decide, as the phone itself then does; a leftover *_CONSTANT_PATH next to a
+silent, built-in or other app's sound means nothing.
+
+Moving them is disconnect-safe: each default sound is read again right before it is moved and
+only moved if it still uses the old file, then goes through phone_sounds.set_default
 (journaled), and each contact is one atomic write that only happens if the contact still
 points at the old file. If the phone drops midway, whatever wasn't moved yet simply uses the
 phone's default sound, and the caller is told which.
@@ -52,6 +58,34 @@ class SoundLinks:
         return " and ".join(parts)
 
 
+class _DefaultCheck:
+    """Whether a default sound uses a file (see the module docstring)."""
+
+    def __init__(self, dev: AdbDevice):
+        self.dev = dev
+        self._user: int | None = None  # the phone's current user, asked once if needed
+        self._resolves: dict[int, bool] = {}  # MediaStore ID -> still exists
+
+    def _setting_id(self, uri: str | None) -> int | None:
+        if self._user is None and phone_sounds.names_user(uri):
+            self._user = phone_sounds.current_user(self.dev)
+        return phone_sounds.external_media_id(uri, self._user or 0)
+
+    def uses(self, d: phone_sounds.DefaultSound, path: str, media_id: int | None) -> bool:
+        setting_id = self._setting_id(d.uri)
+        if setting_id is None:
+            return False  # silent, a built-in sound, or anything else: no file of ours
+        if setting_id == media_id:
+            return True
+        # The ID it names is gone: the phone goes by Samsung's *_CONSTANT_PATH (which
+        # get_default put in d.path only in this case).
+        if d.path is None or d.path != to_storage_path(path):
+            return False
+        if setting_id not in self._resolves:
+            self._resolves[setting_id] = phone_sounds.media_by_id(self.dev, setting_id) is not None
+        return not self._resolves[setting_id]
+
+
 def find_links(dev: AdbDevice, paths: list[str]) -> dict[str, SoundLinks]:
     """What uses each of the files at *paths*: default sounds and contact ringtones."""
     media = {p: phone_sounds.media_for_path(dev, p) for p in paths}
@@ -61,21 +95,19 @@ def find_links(dev: AdbDevice, paths: list[str]) -> dict[str, SoundLinks]:
         for key in phone_sounds.available_keys(dev, sound)
     ]
     contacts = phone_contacts.list_contacts(dev) if any(media.values()) else []
+    user = phone_sounds.uri_user(dev, [c.ringtone for c in contacts])
+    check = _DefaultCheck(dev)
     links = {}
     for path in paths:
-        item, storage = media[path], to_storage_path(path)
+        item = media[path]
         media_id = item.id if item else None
-        keys = tuple(
-            d.key
-            for d in defaults
-            if d.path == storage
-            or (media_id is not None and phone_sounds.external_media_id(d.uri) == media_id)
-        )
+        keys = tuple(d.key for d in defaults if check.uses(d, path, media_id))
         ids = tuple(
             sorted(
                 c.id
                 for c in contacts
-                if media_id is not None and phone_sounds.external_media_id(c.ringtone) == media_id
+                if media_id is not None
+                and phone_sounds.external_media_id(c.ringtone, user) == media_id
             )
         )
         links[path] = SoundLinks(path, media_id, keys, ids)
@@ -94,7 +126,9 @@ def relink(
     dev: AdbDevice, links: SoundLinks, new_path: str, journal: Journal | None = None
 ) -> Relinked:
     """Point the default sounds and contacts in *links* at the file now at *new_path* (the
-    replacement of links.path), once the phone has catalogued it.
+    replacement of links.path), once the phone has catalogued it. Each one is moved only if it
+    still uses the old file: one changed since *links* was found (on the phone, or by another
+    upload) is left alone.
 
     Raises AdbError if the phone disconnects; the exception's `relinked` attribute then says
     what was moved and what wasn't.
@@ -112,9 +146,13 @@ def relink(
             new = phone_sounds.find_media(dev, new_path)  # wait briefly for the phone to index it
         if new.id == links.media_id:
             return result  # the phone kept the same entry: nothing broke
+        check = _DefaultCheck(dev)
         while defaults:
-            phone_sounds.set_default(dev, defaults[0], new_path, journal)
-            result.moved.append(f"your default {_KEY_NAMES.get(defaults[0], defaults[0])}")
+            key = defaults[0]
+            # Read it again right before moving it (compare-and-set, like the contacts below).
+            if check.uses(phone_sounds.get_default(dev, key), links.path, links.media_id):
+                phone_sounds.set_default(dev, key, new_path, journal)
+                result.moved.append(f"your default {_KEY_NAMES.get(key, key)}")
             defaults.pop(0)
         moved_contacts = 0
         while contacts:

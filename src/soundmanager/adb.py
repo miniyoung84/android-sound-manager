@@ -149,9 +149,20 @@ BIDI_CONTROLS = frozenset(
 )
 
 
+# Control characters, and the Unicode line and paragraph separators (U+2028, U+2029), which
+# also break lines in many places (including Python's str.splitlines()).
+_CONTROL_CATEGORIES = frozenset(("Cc", "Zl", "Zp"))
+
+
+def has_line_controls(text: str) -> bool:
+    """True if *text* has control characters (newlines, tabs, ...) or line/paragraph separators."""
+    return any(unicodedata.category(c) in _CONTROL_CATEGORIES for c in text)
+
+
 def has_hidden_controls(text: str) -> bool:
-    """True if *text* has control characters (newlines, tabs, ...) or text-direction controls."""
-    return any(c in BIDI_CONTROLS or unicodedata.category(c) == "Cc" for c in text)
+    """True if *text* has control characters (newlines, tabs, ...), line or paragraph
+    separators, or text-direction controls."""
+    return any(c in BIDI_CONTROLS or unicodedata.category(c) in _CONTROL_CATEGORIES for c in text)
 
 
 def valid_phone_file_name(name: str) -> bool:
@@ -167,10 +178,36 @@ def valid_phone_file_name(name: str) -> bool:
     )
 
 
+# Invisible formatting characters that are left as they are when a name is shown: they are part
+# of how emoji and some scripts are written (and change nothing else).
+_SHOWN_AS_IS = frozenset(("\u200c", "\u200d"))  # zero-width non-joiner, zero-width joiner
+_EMOJI_TAGS = range(0xE0020, 0xE0080)  # the tags in flag emoji like England's
+
+
 def display_name(text: str) -> str:
-    """*text* (a name from the phone) safe to show: control and text-direction characters are
-    replaced with "�" so they can't break lines or disguise the name."""
-    return "".join("\ufffd" if has_hidden_controls(c) else c for c in text)
+    """*text* (a name from the phone) safe to show.
+
+    Control and text-direction characters are replaced with "�" so they can't break lines
+    or disguise the name. Other invisible formatting characters (allowed in names) are shown by
+    their code, like "tone⟨U+200B⟩.mp3", so a name can't pass for another that looks the same;
+    the joiners inside emoji and the tags of a flag emoji are left alone.
+    """
+    out: list[str] = []
+    after_emoji = False  # inside an emoji, where tag characters are expected
+    for c in text:
+        if has_hidden_controls(c):
+            out.append("\ufffd")
+            after_emoji = False
+        elif unicodedata.category(c) == "Cf" and c not in _SHOWN_AS_IS:
+            if ord(c) in _EMOJI_TAGS and after_emoji:
+                out.append(c)
+            else:
+                out.append(f"\u27e8U+{ord(c):04X}\u27e9")
+                after_emoji = False
+        else:
+            out.append(c)
+            after_emoji = unicodedata.category(c) == "So" or (c in _SHOWN_AS_IS and after_emoji)
+    return "".join(out)
 
 
 def name_key(name: str) -> str:
@@ -262,17 +299,35 @@ class RemoteFile:
 # --------------------------------------------------------------------------- adb plumbing
 
 
+def _decode(data: bytes | str | None) -> str:
+    """adb's output as text, exactly: a lone "\\r" (which can be part of a file name or a title)
+    is kept, not turned into a line break as Python's text mode would. See output_lines."""
+    if isinstance(data, str):
+        return data
+    return (data or b"").decode("utf-8", errors="replace")
+
+
+def output_lines(output: str) -> list[str]:
+    """The lines of adb output: split only at "\\n" (a "\\r" before it, from "\\r\\n", is
+    dropped). str.splitlines() would also split at "\\r", "\\v", "\\f", "\\x1c"-"\\x1e",
+    "\\x85", U+2028 and U+2029, all of which a name or title on the phone can contain, letting
+    it pass for a line of its own."""
+    return [line.removesuffix("\r") for line in output.split("\n")]
+
+
 def _run(args: list[str], timeout: float = 60, input: str | None = None) -> str:
     """Run adb with *args*. *input* is sent to its standard input (else it gets none)."""
     cmd = [find_tool("adb"), *args]
-    stdin = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
+    if input is not None:
+        # As text mode sent it before: each "\n" as the platform's line ending.
+        stdin = {"input": input.replace("\n", os.linesep).encode("utf-8")}
+    else:
+        stdin = {"stdin": subprocess.DEVNULL}
     try:
+        # Read as bytes and decode here: text mode would turn a lone "\r" into "\n".
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=timeout,
             creationflags=_NO_WINDOW,
             **stdin,
@@ -285,7 +340,8 @@ def _run(args: list[str], timeout: float = 60, input: str | None = None) -> str:
         # Never put a shell command's output into the error: errors are logged and shown, and
         # that output can be private (notification text, contact names).
         is_shell = "shell" in args[:3]
-        detail = (proc.stderr if is_shell else (proc.stderr or proc.stdout)).strip()[:1000]
+        stderr, stdout = _decode(proc.stderr), _decode(proc.stdout)
+        detail = (stderr if is_shell else (stderr or stdout)).strip()[:1000]
         if not detail:
             # adb itself killed or cut off reports -1 (4294967295 on Windows); anything else is
             # just the phone-side command failing quietly.
@@ -296,13 +352,13 @@ def _run(args: list[str], timeout: float = 60, input: str | None = None) -> str:
                 else f"A command on the phone failed (exit code {proc.returncode})."
             )
         raise AdbError(detail)
-    return proc.stdout
+    return _decode(proc.stdout)
 
 
 def parse_devices(output: str) -> list[Device]:
     """Parse the output of `adb devices -l`."""
     devices = []
-    for line in output.splitlines():
+    for line in output_lines(output):
         line = line.strip()
         if not line or line.startswith(("List of devices", "*")):
             continue
@@ -438,7 +494,7 @@ def parse_mdns_services(output: str) -> list[WifiService]:
     is never shown or logged.)
     """
     found = []
-    for line in output.splitlines():
+    for line in output_lines(output):
         m = _SERVICE_RE.match(line.strip())
         if not m:
             continue
@@ -508,18 +564,26 @@ def disconnect(serial: str) -> None:
     _run(["disconnect", serial], timeout=15)
 
 
-# A `find` test that leaves out any path with a newline in it. File listings are read line by
-# line, so a file named "a.mp3<newline>b" would otherwise read as a different file "a.mp3".
-# (The pattern is built by the phone's shell: "*", a newline, "*".)
-FIND_NO_NEWLINES = "! -path \"$(printf '*\\n*')\""
+# `find` tests that leave out any path with a line break ("\\n" or "\\r") in it. File listings
+# are read line by line, so a file named "a.mp3<newline>b" would otherwise read as a different
+# file "a.mp3". (Each pattern is built by the phone's shell: "*", the character, "*".) Any other
+# control character or line separator is caught by parse_stat_listing.
+FIND_NO_NEWLINES = "! -path \"$(printf '*\\n*')\" ! -path \"$(printf '*\\r*')\""
+
+
+_SIZE_RE = re.compile("[0-9]+")
+_MTIME_RE = re.compile("-?[0-9]+")
 
 
 def parse_stat_listing(output: str) -> list[RemoteFile]:
-    """Parse lines of `stat -c '%s|%Y|%n'` output, skipping hidden files."""
+    """Parse lines of `stat -c '%s|%Y|%n'` output, skipping hidden files and any path with a
+    control character or line separator in it (it can't be told apart from a listing line)."""
     files = []
-    for line in output.splitlines():
+    for line in output_lines(output):
         parts = line.split("|", 2)
-        if len(parts) != 3 or not parts[0].isdigit():
+        if len(parts) != 3 or not (_SIZE_RE.fullmatch(parts[0]) and _MTIME_RE.fullmatch(parts[1])):
+            continue
+        if has_line_controls(parts[2]):
             continue
         if PurePosixPath(parts[2]).name.startswith("."):  # hidden, incl. unfinished uploads
             continue

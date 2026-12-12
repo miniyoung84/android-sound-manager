@@ -1,6 +1,8 @@
 """Wi-Fi (wireless debugging) pairing and connecting. adb itself is replaced; nothing goes on
 the network. Addresses are documentation/private examples."""
 
+import os
+
 import pytest
 
 from soundmanager import adb, wifi
@@ -256,12 +258,13 @@ def test_pairing_code_goes_to_adbs_prompt_not_its_command_line(monkeypatch):
 
     def fake_subprocess_run(cmd, **kw):
         seen.update(cmd=cmd, **kw)
-        out = "Enter pairing code: Successfully paired to 192.168.1.20:37001\n"
-        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        out = b"Enter pairing code: Successfully paired to 192.168.1.20:37001\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr=b"")
 
     monkeypatch.setattr(adb, "find_tool", lambda name: "adb")
     monkeypatch.setattr(adb.subprocess, "run", fake_subprocess_run)
     adb.pair("192.168.1.20:37001", "123456")
     assert seen["cmd"] == ["adb", "pair", "192.168.1.20:37001"]  # other programs can see this
-    assert seen["input"] == "123456\n" and "stdin" not in seen
+    # One line, ended the way this platform ends lines (as adb's prompt reads it).
+    assert seen["input"] == ("123456" + os.linesep).encode() and "stdin" not in seen
     assert seen["timeout"] == 30

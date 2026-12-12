@@ -52,6 +52,7 @@ import com.androidsoundmanager.app.data.ContactRepository
 import com.androidsoundmanager.app.data.Sound
 import com.androidsoundmanager.app.data.SoundRepository
 import com.androidsoundmanager.app.data.SoundType
+import com.androidsoundmanager.app.data.myUserId
 import com.androidsoundmanager.app.data.soundForRingtone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -157,7 +158,7 @@ fun ContactsScreen() {
                         leading = { InitialAvatar(c.name) },
                         title = c.name,
                         subtitle = c.ringtone?.let {
-                            "♪ " + (soundForRingtone(it, ringtones)?.title ?: "Custom ringtone")
+                            "♪ " + (soundForRingtone(it, ringtones, myUserId())?.title ?: "Custom ringtone")
                         },
                         trailing = if (c.ringtone != null) ({ Pill("Custom") }) else null,
                     )
@@ -207,7 +208,7 @@ private fun ContactDetail(
     onMessageSound: () -> Unit,
 ) {
     // Matched by media ID: the same sound can be written as several different links.
-    val current = soundForRingtone(contact.ringtone, ringtones)
+    val current = soundForRingtone(contact.ringtone, ringtones, myUserId())
     val initial = when {
         contact.ringtone == null -> Choice.PhoneDefault
         current != null -> Choice.Pick(current)

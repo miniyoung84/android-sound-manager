@@ -114,7 +114,7 @@ class FolderFilter(QComboBox):
 
 
 def folder_label(folder: str) -> str:
-    return folder.replace("/", "  ›  ")
+    return adb.display_name(folder).replace("/", "  ›  ")
 
 
 def _folder_sort_key(folder: str) -> list[str]:

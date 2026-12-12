@@ -112,7 +112,7 @@ def test_disconnect_while_relinking_says_what_was_lost(tmp_path):
     phone.reconnect()
     ps.recover_pending(phone, journal)
     assert journal.load(phone.serial) is None
-    assert ps.external_media_id(phone.settings["notification_sound"]) in (42, 77)
+    assert ps.external_media_id(phone.settings["notification_sound"], 0) in (42, 77)
     assert phone.settings["notification_sound_CONSTANT_PATH"] == ps.build_constant_path(TONE.path)
     assert phone.contacts[1]["ringtone"] == f"{ps.MEDIA_URI}/42"  # never reached: old file
 
@@ -132,3 +132,69 @@ def test_relink_reports_if_the_new_file_never_shows_up(monkeypatch):
     with pytest.raises(AdbError) as info:
         sound_links.relink(phone, links, TONE_REMOTE)
     assert info.value.relinked.lost == links
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        None,  # silent
+        "content://com.example.sounds/tone/42",  # another app's sound
+        "file:///storage/emulated/0/Ringtones/My%20Tone,%20v2.mp3",
+        "content://media/internal/audio/media/7",  # a built-in sound
+        "content://10@media/external/audio/media/42",  # another user's (profile's) entry 42
+    ],
+)
+def test_a_stale_samsung_path_alone_never_counts_as_using_the_file(setting, tmp_path):
+    # Samsung's *_CONSTANT_PATH still names the file, but the setting itself doesn't use it.
+    phone = make_phone()
+    if setting is None:
+        phone.settings.pop("ringtone")
+    else:
+        phone.settings["ringtone"] = setting
+    phone.settings["ringtone_CONSTANT_PATH"] = ps.build_constant_path(TONE.path)
+    links = sound_links.find_links(phone, [TONE_REMOTE])[TONE_REMOTE]
+    assert links.defaults == ("notification_sound",)
+
+    replace_file(phone)
+    sound_links.relink(phone, links, TONE_REMOTE, Journal(tmp_path / "j"))
+    assert phone.settings.get("ringtone") == setting  # left alone
+
+
+def test_a_setting_whose_entry_is_gone_goes_by_the_samsung_path():
+    # The setting's ID no longer exists (the file was replaced on the phone itself): the phone
+    # then plays the file *_CONSTANT_PATH names, so that file is in use.
+    phone = make_phone()
+    phone.settings["alarm_alert"] = "content://0@media/external/audio/media/999"
+    phone.settings["alarm_alert_CONSTANT_PATH"] = ps.build_constant_path(TONE.path)
+    links = sound_links.find_links(phone, [TONE_REMOTE])[TONE_REMOTE]
+    assert links.defaults == ("ringtone", "notification_sound", "alarm_alert")
+
+    replace_file(phone)
+    result = sound_links.relink(phone, links, TONE_REMOTE)
+    assert "your default alarm" in result.moved
+    assert ps.external_media_id(phone.settings["alarm_alert"], 0) == 77
+
+
+def test_relink_leaves_a_default_changed_since_alone(tmp_path):
+    # Links are found once before a (multi-file) upload; meanwhile the user picks another
+    # notification sound. Only what still uses the old file is moved.
+    phone = make_phone()
+    links = sound_links.find_links(phone, [TONE_REMOTE])[TONE_REMOTE]
+    assert links.defaults == ("ringtone", "notification_sound")
+    replace_file(phone)
+    ps.set_default(phone, "notification_sound", "/sdcard/Ringtones/second.ogg")
+    picked = phone.settings["notification_sound"]
+
+    result = sound_links.relink(phone, links, TONE_REMOTE, Journal(tmp_path / "j"))
+
+    assert phone.settings["notification_sound"] == picked
+    assert ps.external_media_id(phone.settings["ringtone"], 0) == 77
+    assert result.moved == ["your default ringtone", "the ringtone for 2 contacts"]
+    assert result.lost is None
+
+
+def test_contacts_of_another_user_are_not_counted():
+    phone = make_phone()
+    phone.contacts[2]["ringtone"] = "content://10@media/external/audio/media/42"
+    links = sound_links.find_links(phone, [TONE_REMOTE])[TONE_REMOTE]
+    assert links.contacts == (1,)

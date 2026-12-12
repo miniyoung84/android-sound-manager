@@ -895,6 +895,43 @@ def test_replacing_a_sound_moves_what_used_it(window, monkeypatch, tmp_path):
     panel.upload_paths([str(local)])
     assert wait_until(lambda: len(texts) == 2 and not window.runner.busy)
     assert "tone.mp3: the ringtone for 1 contact and your default ringtone" in texts[1]
+    assert window.journal.take_saved_notes() == []  # shown, so not shown again next time
+
+
+def test_links_being_moved_are_noted_for_the_next_start(window, monkeypatch, tmp_path):
+    """If the app is closed or killed while a replaced sound's links are moved, the next start
+    says what may not have been moved."""
+    links = sound_links.SoundLinks(FILE.path, 5, ("ringtone",), (1,))
+    monkeypatch.setattr(sound_links, "find_links", lambda dev, paths: {FILE.path: links})
+    next_start = []
+
+    def relink(dev, old, new_path, journal):
+        # What a new start would show if the app ended right now.
+        next_start.extend(Journal(journal.directory).take_saved_notes())
+        return sound_links.Relinked(["your default ringtone"])
+
+    monkeypatch.setattr(sound_links, "relink", relink)
+    monkeypatch.setattr(adb.AdbDevice, "push", lambda self, p, d: f"{d}/{p.name}")
+    monkeypatch.setattr(mw, "_message", lambda *a, **k: True)
+    local = tmp_path / "tone.mp3"
+    local.write_bytes(b"x")
+    window.panels[0].upload_paths([str(local)])
+    assert wait_until(lambda: next_start and not window.runner.busy)
+    assert "tone.mp3: the ringtone for 1 contact and your default ringtone" in next_start[0]
+    assert window.journal.take_saved_notes() == []  # done: nothing left for the next start
+
+
+def test_notes_left_by_the_last_run_are_shown_at_start(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(adb, "list_devices", lambda: [])
+    journal = Journal(tmp_path / "j")
+    journal.save_note("relink-1", "These may not have been moved: tone.mp3")
+    shown = []
+    monkeypatch.setattr(mw, "_message", lambda _p, title, text, **k: shown.append((title, text)))
+    w = mw.MainWindow(journal=journal, library_dir=tmp_path / "lib")
+    assert wait_until(lambda: shown)
+    assert shown == [("Not finished last time", "These may not have been moved: tone.mp3")]
+    assert Journal(tmp_path / "j").take_saved_notes() == []  # shown once
+    w.close()
 
 
 # --------------------------------------------------------------------------- closing
@@ -1017,3 +1054,20 @@ def test_phone_app_builds_on_its_own_thread_then_installs_with_phone_steps(windo
     assert window.app_runner.waiting_text() == "Waiting for the phone app build to finish…"
     release.set()
     assert wait_until(lambda: installs and not window._app_busy)
+
+
+def test_invisible_characters_in_phone_names_are_shown(window, monkeypatch):
+    sneaky = adb.RemoteFile("/sdcard/Ringtones/tone\u200b.mp3", 1000, 1_700_000_000)
+    monkeypatch.setattr(
+        adb.AdbDevice,
+        "list_dir",
+        lambda self, d: [FILE, sneaky] if d.endswith("Ringtones") else [],
+    )
+    panel, contacts = window.panels[0], window.contacts_panel
+    panel.refresh()
+    contacts.refresh()
+    assert wait_until(lambda: panel.table.rowCount() == 2 and contacts.sound_combo.count() == 3)
+    shown = {panel.table.item(r, 0).text() for r in range(2)}
+    assert shown == {"tone.mp3", "tone\u27e8U+200B\u27e9.mp3"}
+    combo = {contacts.sound_combo.itemText(i) for i in range(contacts.sound_combo.count())}
+    assert "tone\u27e8U+200B\u27e9.mp3" in combo
