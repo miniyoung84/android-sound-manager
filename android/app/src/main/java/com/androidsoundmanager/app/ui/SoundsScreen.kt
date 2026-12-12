@@ -4,11 +4,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.net.Uri
 import android.provider.Settings
+import android.view.DragAndDropPermissions
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -25,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
@@ -32,6 +37,8 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
@@ -39,6 +46,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -48,26 +57,37 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.mimeTypes
+import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.androidsoundmanager.app.data.CurrentDefault
+import com.androidsoundmanager.app.data.ImportSource
+import com.androidsoundmanager.app.data.MAX_IMPORT_SOUNDS
 import com.androidsoundmanager.app.data.Sound
 import com.androidsoundmanager.app.data.SoundRepository
 import com.androidsoundmanager.app.data.SoundType
 import com.androidsoundmanager.app.data.TreeRow
+import com.androidsoundmanager.app.data.acceptsDropMime
+import com.androidsoundmanager.app.data.acceptsIncomingUris
 import com.androidsoundmanager.app.data.folderAndParents
+import com.androidsoundmanager.app.data.isZipFile
 import com.androidsoundmanager.app.data.treeRows
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -80,13 +100,29 @@ val TwoPaneWidth = 600.dp
 private val canSave = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 private val canTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
-/** [selectOnLoad]: a sound saved from elsewhere (a share) to open once the list has loaded. */
+/**
+ * [selectOnLoad]: a sound saved from elsewhere (a share) to open once the list has loaded.
+ * [openOnLoad]: a folder that just received sounds, opened once the list has reloaded.
+ * [onImport]: start adding several sounds (picked here, or dropped on the list).
+ */
 @Composable
-fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: () -> Unit = {}) {
+fun SoundsScreen(
+    type: SoundType,
+    selectOnLoad: Long? = null,
+    onSelectedOnLoad: () -> Unit = {},
+    openOnLoad: String? = null,
+    onOpenedOnLoad: () -> Unit = {},
+    onImport: (ImportRequest) -> Unit = {},
+) {
     val context = LocalContext.current
     val repo = remember { SoundRepository(context.applicationContext) }
     val player = rememberPreviewPlayer()
     val scope = rememberCoroutineScope()
+    var addMenu by remember { mutableStateOf(false) }
+    var dropHover by remember { mutableStateOf(false) }
+    var pendingOpen by remember { mutableStateOf<String?>(null) }
+    // Access to a dropped file being edited; given back when the editor closes.
+    var editorPermissions by remember { mutableStateOf<DragAndDropPermissions?>(null) }
 
     var sounds by remember(type) { mutableStateOf<List<Sound>>(emptyList()) }
     var current by remember(type) { mutableStateOf<CurrentDefault?>(null) }
@@ -117,9 +153,97 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
             reload++
         }
     }
-    val addSound = {
+    // Several sounds, a folder, or a zip go straight into the sound folders (no editor).
+    // No lasting access is kept to anything picked here.
+    val pickSeveral = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            val taken = uris.take(MAX_IMPORT_SOUNDS)
+            onImport(ImportRequest(ImportSource.Files(taken, leftOut = uris.size - taken.size)))
+        }
+    }
+    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) onImport(ImportRequest(ImportSource.Folder(uri)))
+    }
+    val pickZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) onImport(ImportRequest(ImportSource.Zip(uri)))
+    }
+    val addOne = {
         player.stop()
         pickFile.launch(arrayOf("audio/*", "video/*"))
+    }
+
+    // Files dropped from another app (split screen on the Fold): one sound opens in the editor,
+    // a zip or several files go to the add-several-sounds dialog.
+    val activity = context.findActivity()
+    val onDropped by rememberUpdatedState { uris: List<Uri>, permissions: DragAndDropPermissions? ->
+        scope.launch {
+            val single = uris.singleOrNull()
+            val kind = withContext(Dispatchers.IO) {
+                when {
+                    !context.acceptsIncomingUris(uris) -> null
+                    single == null -> "files"
+                    else -> {
+                        val mime = runCatching { context.contentResolver.getType(single) }.getOrNull()
+                        when {
+                            isZipFile(mime, repo.displayName(single)) -> "zip"
+                            mime != null && (mime.startsWith("audio/") || mime.startsWith("video/")) -> "edit"
+                            else -> null
+                        }
+                    }
+                }
+            }
+            when (kind) {
+                "files" -> {
+                    val taken = uris.take(MAX_IMPORT_SOUNDS)
+                    onImport(ImportRequest(ImportSource.Files(taken, uris.size - taken.size), permissions))
+                }
+                "zip" -> onImport(ImportRequest(ImportSource.Zip(single!!), permissions))
+                "edit" -> {
+                    player.stop()
+                    val title = withContext(Dispatchers.IO) { repo.displayTitle(single!!) }
+                    editorPermissions?.let { runCatching { it.release() } }
+                    editorPermissions = permissions
+                    editor = EditorSource(single!!, title, isCopy = false)
+                }
+                else -> {
+                    runCatching { permissions?.release() }
+                    message = "Only sound files and zip files can be dropped here."
+                }
+            }
+        }
+    }
+    val dropTarget = remember {
+        object : DragAndDropTarget {
+            override fun onEntered(event: DragAndDropEvent) {
+                dropHover = true
+            }
+
+            override fun onExited(event: DragAndDropEvent) {
+                dropHover = false
+            }
+
+            override fun onEnded(event: DragAndDropEvent) {
+                dropHover = false
+            }
+
+            override fun onDrop(event: DragAndDropEvent): Boolean {
+                dropHover = false
+                val drag = event.toAndroidDragEvent()
+                val clip = drag.clipData ?: return false
+                val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+                    .filter { it.scheme == "content" } // never file:// links
+                if (uris.isEmpty()) return false
+                // Only valid while the drop is being handled; given back once the import ends.
+                val permissions = runCatching { activity?.requestDragAndDropPermissions(drag) }.getOrNull()
+                onDropped(uris, permissions)
+                return true
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { editorPermissions?.let { runCatching { it.release() } } }
     }
 
     LaunchedEffect(selectOnLoad) {
@@ -127,6 +251,13 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
             selectId = selectOnLoad
             reload++
             onSelectedOnLoad()
+        }
+    }
+    LaunchedEffect(openOnLoad) {
+        if (openOnLoad != null) {
+            pendingOpen = openOnLoad
+            reload++
+            onOpenedOnLoad()
         }
     }
     LaunchedEffect(type, reload) {
@@ -137,6 +268,12 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
         selected = wanted?.let { id -> list.firstOrNull { it.id == id } }
         selected?.let { openFolders = openFolders + folderAndParents(it.folder) }
         selectId = null
+        pendingOpen?.let { folder ->
+            // Show the folder that just received sounds (not a sound's details).
+            selected = null
+            openFolders = openFolders + folderAndParents(folder)
+            pendingOpen = null
+        }
     }
     // Re-check after returning from Settings (permission) or another app (new files).
     LifecycleResumeEffect(Unit) {
@@ -160,7 +297,15 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val twoPane = maxWidth >= TwoPaneWidth
         val list = @Composable { modifier: Modifier ->
-            Box(modifier) {
+            val droppable = if (canSave) {
+                modifier.dragAndDropTarget(
+                    shouldStartDragAndDrop = { event -> event.mimeTypes().any(::acceptsDropMime) },
+                    target = dropTarget,
+                )
+            } else {
+                modifier
+            }
+            Box(droppable) {
                 SoundList(
                     type, sounds, current, selected?.id, player, openFolders,
                     onToggleFolder = { f ->
@@ -170,13 +315,68 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
                 ) {
                     selected = it
                 }
+                if (dropHover) {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .padding(8.dp)
+                            .border(3.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.large),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Pill("Drop to add sounds")
+                    }
+                }
                 if (canSave) {
-                    ExtendedFloatingActionButton(
-                        onClick = addSound,
-                        icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
-                        text = { Text("Add sound") },
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp),
-                    )
+                    Box(Modifier.align(Alignment.BottomEnd).padding(20.dp)) {
+                        ExtendedFloatingActionButton(
+                            onClick = {
+                                player.stop()
+                                addMenu = true
+                            },
+                            icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                            text = { Text("Add sound") },
+                        )
+                        DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("One sound (open in editor)") },
+                                leadingIcon = { Icon(Icons.Rounded.AudioFile, contentDescription = null) },
+                                onClick = {
+                                    addMenu = false
+                                    addOne()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Several sounds") },
+                                leadingIcon = { Icon(Icons.Rounded.LibraryMusic, contentDescription = null) },
+                                onClick = {
+                                    addMenu = false
+                                    pickSeveral.launch(arrayOf("audio/*"))
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("A folder") },
+                                leadingIcon = { Icon(Icons.Rounded.Folder, contentDescription = null) },
+                                onClick = {
+                                    addMenu = false
+                                    pickFolder.launch(null)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("A zip file") },
+                                leadingIcon = { Icon(Icons.Rounded.FolderZip, contentDescription = null) },
+                                onClick = {
+                                    addMenu = false
+                                    pickZip.launch(
+                                        arrayOf(
+                                            "application/zip",
+                                            "application/x-zip-compressed",
+                                            "application/octet-stream",
+                                        ),
+                                    )
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -229,9 +429,15 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
             SoundEditor(
                 source = src,
                 initialType = type,
-                onDismiss = { editor = null },
+                onDismiss = {
+                    editor = null
+                    editorPermissions?.let { runCatching { it.release() } }
+                    editorPermissions = null
+                },
                 onSaved = { savedType, id, title, madeDefault ->
                     editor = null
+                    editorPermissions?.let { runCatching { it.release() } }
+                    editorPermissions = null
                     if (savedType == type) selectId = id
                     reload++
                     message = savedMessage(savedType, title, madeDefault)

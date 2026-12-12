@@ -22,7 +22,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** A problem with the file or the edit, worded for the user. */
-class EditError(message: String) : Exception(message)
+open class EditError(message: String) : Exception(message)
 
 private const val TIMEOUT_US = 10_000L
 private const val MAX_IDLE_POLLS = 1_000 // ~10 s without progress means the codec is stuck

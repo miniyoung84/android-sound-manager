@@ -30,6 +30,7 @@ USB-connected Android phone, from both the desktop and the phone.
 | ✅ | App sounds: every app's notification categories, the sound each plays, one click to open it on the phone | Desktop + phone |
 | ✅ | Phone app: browse, preview, and set default sounds; per-contact ringtones | Phone app |
 | ✅ | Phone app: add any audio or video file (or Share one to it from any app), edit a copy (trim, fade, volume, normalize), delete to trash | Phone app |
+| ✅ | Phone app: add several sounds at once (pick files, a folder or a zip, Share them, or drag them in from another app in split screen), keeping their folders | Phone app |
 | ✅ | Save (or send) and set as ringtone / notification / alarm in one step, always with a confirmation | Desktop + phone app |
 | ✅ | Back up the phone's sounds, default sounds, and contact ringtones to one file; restore it to any phone (with Undo) | Desktop |
 | ✅ | Install or update the phone app from the desktop (builds it from this repo if needed) | Desktop |
@@ -91,6 +92,11 @@ select it with one tap.
 - **Shared files (phone app):** only content links the sending app actually granted access to,
   never `file://` links or this app's own providers; unedited copies are checked again before
   they're saved.
+- **Adding several sounds (phone app):** names from a folder or zip are cleaned (no control or
+  text-direction characters, no leading dots, no `..`) and only ever used as MediaStore names,
+  never as paths. Zips inside zips aren't opened; at most 2000 sounds, 200 MB each and 4 GB in
+  all per import (counted from the real data, never the sizes a zip claims). Each sound is
+  checked to be playable before it becomes visible, and Cancel never leaves a half-written file.
 
 ## TODO
 
@@ -159,6 +165,8 @@ Roughly in build order. Check items off as they land.
   using the phone's own decoders and AAC encoder (device tests run the real codecs)
 - [x] Delete a sound to the phone's trash (recoverable for 30 days)
 - [x] Share an audio or video file from any app (Files, Gallery, Downloads…) straight into the editor
+- [x] Add several sounds at once: several files, a whole folder or a zip (keeps their folders,
+  up to 3 levels), from the Add sound menu, Share, or drag and drop in split screen
 - ~~App sounds on the phone itself~~ Not possible: Android only shows other apps' notification
   categories over USB (the desktop's App sounds tab), never to another app
 - [ ] Local socket server so the desktop can drive it via `adb forward`

@@ -43,8 +43,10 @@
             </intent-filter>
         </activity>
 
-        <!-- "Share → Sound Manager" for one audio or video file: opens it in the editor.
-             Saving needs Android 10+, so the share target only exists there. -->
+        <!-- "Share → Sound Manager": one audio or video file opens in the editor; several audio
+             files, or one zip, open the add-several-sounds dialog. The app checks every share
+             again (content:// links only). Saving needs Android 10+, so the share target only
+             exists there. -->
         <activity-alias
             android:name=".ShareTarget"
             android:targetActivity=".MainActivity"
@@ -55,6 +57,13 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="audio/*" />
                 <data android:mimeType="video/*" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
             </intent-filter>
         </activity-alias>
     </application>
