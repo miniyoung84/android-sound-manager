@@ -218,8 +218,12 @@ class PhonePanel(QWidget):
         fn: Callable[[], Any],
         on_done: Callable[[Any], None] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
+        label: str | None = "work on the phone",
     ) -> None:
-        """Run *fn* in the background with this panel's actions disabled meanwhile."""
+        """Run *fn* in the background with this panel's actions disabled meanwhile.
+
+        *label* names it if the user closes the app while it runs (None for plain reads,
+        which are simply dropped)."""
         self.set_busy(True)
 
         def done(result):
@@ -233,7 +237,7 @@ class PhonePanel(QWidget):
             if on_error:  # runs last so its more specific status message wins
                 on_error(exc)
 
-        self.main.runner.submit(fn, done, failed)
+        self.main.runner.submit(fn, done, failed, label=label)
 
     def refresh(self) -> None:  # pragma: no cover - overridden
         raise NotImplementedError

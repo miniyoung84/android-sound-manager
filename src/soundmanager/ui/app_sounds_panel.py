@@ -150,7 +150,7 @@ class AppSoundsPanel(PhonePanel):
             if token == self._token:
                 self._populate(*result)
 
-        self.run(work, done)
+        self.run(work, done, label=None)
 
     def _populate(self, apps, labels) -> None:
         self.apps, self.labels = apps, labels
@@ -235,4 +235,4 @@ class AppSoundsPanel(PhonePanel):
         def done(_):
             self.main.status(f"Opened {what} on the phone. Unlock it, tap Sound, and pick one.")
 
-        self.run(work, done)
+        self.run(work, done, label=None)  # only opens a settings screen on the phone

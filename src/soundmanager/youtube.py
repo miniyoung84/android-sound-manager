@@ -4,7 +4,11 @@ Only download content you have the rights to use.
 
 Safety limits: http(s) links only, one video per link (never a whole playlist), at most
 MAX_DURATION_S long and MAX_FILESIZE bytes, partial files kept out of the library, and a
-cancel button that stops the transfer.
+cancel button that stops the transfer and the conversion after it.
+
+yt-dlp only downloads; the audio is then extracted with our own ffmpeg call (see
+audio.extract_best), which has a time limit and is stopped at once when the download is
+cancelled or the app closes.
 """
 
 from __future__ import annotations
@@ -19,6 +23,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import audio, procs
+from .adb import safe_local_name, unique_path
 from .tools import ToolNotFoundError, find_tool
 
 ProgressCallback = Callable[[float], None]  # 0.0 - 1.0
@@ -59,15 +65,19 @@ def _js_runtimes() -> dict[str, dict[str, str]]:
 def build_options(
     out_dir: Path,
     temp_dir: Path,
-    codec: str = "m4a",
     progress: ProgressCallback | None = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
+    """yt-dlp options: download into *out_dir* (partial files in *temp_dir*), nothing else."""
     import yt_dlp
 
-    def hook(d: dict[str, Any]) -> None:
-        if cancel is not None and cancel.is_set():
+    def stop_if_cancelled(*_args) -> None:
+        # procs.cancelled(): the app is closing (the task runner's own cancel flag).
+        if (cancel is not None and cancel.is_set()) or procs.cancelled():
             raise yt_dlp.utils.DownloadCancelled("Cancelled")
+
+    def hook(d: dict[str, Any]) -> None:
+        stop_if_cancelled()
         if progress and d.get("status") == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             if total:
@@ -92,8 +102,12 @@ def build_options(
         # Trust the OS certificate store instead of certifi's bundle, so HTTPS works behind
         # antivirus TLS scanning (e.g. Avast Web Shield) and corporate proxies.
         "compat_opts": {"no-certifi"},
-        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": codec}],
+        # No post-processing inside yt-dlp (its ffmpeg runs couldn't be stopped); the audio is
+        # extracted afterwards by download_audio().
+        "postprocessors": [],
+        "fixup": "never",
         "progress_hooks": [hook],
+        "postprocessor_hooks": [stop_if_cancelled],
     }
 
 
@@ -156,37 +170,57 @@ def _clean_error(exc: Exception) -> str:
     return text.splitlines()[0][:300] if text else "The download failed."
 
 
+def _downloaded_file(info: dict[str, Any] | None, folder: Path) -> Path | None:
+    requested = (info or {}).get("requested_downloads") or []
+    if requested and requested[0].get("filepath"):
+        path = Path(requested[0]["filepath"]).resolve()
+        if path.is_file() and path.is_relative_to(folder.resolve()):
+            return path
+    return None
+
+
 def download_audio(
     url: str,
     out_dir: Path,
-    codec: str = "m4a",
     progress: ProgressCallback | None = None,
     cancel: threading.Event | None = None,
 ) -> Path:
-    """Download *url* as audio into *out_dir*; returns the final file path."""
+    """Download *url* as audio into *out_dir*; returns the final file path.
+
+    The audio is copied out untouched when the phone can play its format, else converted to
+    AAC (.m4a), like an imported file.
+    """
     import yt_dlp  # imported lazily: it is slow to import
 
     url = validate_url(url)
     out_dir.mkdir(parents=True, exist_ok=True)
     temp_dir = Path(tempfile.mkdtemp(prefix="asm-dl-"))
+    raw_dir = temp_dir / "download"
     try:
-        with yt_dlp.YoutubeDL(build_options(out_dir, temp_dir, codec, progress, cancel)) as ydl:
-            info = ydl.extract_info(url, download=True)
+        with procs.cancel_scope(cancel):
+            with yt_dlp.YoutubeDL(build_options(raw_dir, temp_dir, progress, cancel)) as ydl:
+                info = ydl.extract_info(url, download=True)
             if info and info.get("entries") is not None:  # playlist wrapper: take its one entry
                 entries = [e for e in info["entries"] if e]
                 info = entries[0] if entries else None
-            requested = (info or {}).get("requested_downloads") or []
-            if requested and requested[0].get("filepath"):
-                path = Path(requested[0]["filepath"])
-                if path.is_file():
-                    return path
-            if info and (info.get("duration") or 0) > MAX_DURATION_S:
-                raise YoutubeError("That video is longer than an hour; pick a shorter one.")
-            raise YoutubeError("Nothing was downloaded (the video may be too large or private).")
-    except yt_dlp.utils.DownloadCancelled as exc:
+            raw = _downloaded_file(info, raw_dir)
+            if raw is None:
+                if info and (info.get("duration") or 0) > MAX_DURATION_S:
+                    raise YoutubeError("That video is longer than an hour; pick a shorter one.")
+                raise YoutubeError(
+                    "Nothing was downloaded (the video may be too large or private)."
+                )
+            procs.check_cancelled()
+            # Extract in the temp folder; only a finished file is moved into the library.
+            out = audio.extract_best(raw, temp_dir / "audio")
+            procs.check_cancelled()
+            dest = unique_path(out_dir / f"{safe_local_name(raw.stem) or 'download'}{out.suffix}")
+            shutil.move(str(out), dest)
+            return dest
+    except (yt_dlp.utils.DownloadCancelled, procs.Cancelled) as exc:
         raise Cancelled("Download cancelled.") from exc
     except yt_dlp.utils.YoutubeDLError as exc:
-        if cancel is not None and cancel.is_set():
+        if (cancel is not None and cancel.is_set()) or procs.cancelled():
             raise Cancelled("Download cancelled.") from exc
         raise YoutubeError(_clean_error(exc)) from exc
     finally:

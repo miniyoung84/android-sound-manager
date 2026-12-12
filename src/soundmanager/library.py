@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import math
 import os
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +20,10 @@ AUDIO_EXTENSIONS = (".mp3", ".ogg", ".m4a", ".wav", ".opus", ".flac", ".aac")
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".3gp", ".ts")
 # Formats every Android phone plays as a ringtone; anything else is converted on import.
 PHONE_READY = (".mp3", ".ogg", ".m4a")
+# Remembers each sound's length between runs, so the list shows up without re-reading files.
+DURATION_CACHE_FILE = (
+    Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AndroidSoundManager" / "durations.json"
+)
 
 
 @dataclass(frozen=True)
@@ -144,14 +151,116 @@ def move_to_folder(path: Path, directory: Path, folder: str) -> Path:
     raise LibraryError(f"Couldn't find a free name for {path.name} in that folder.")
 
 
+# --------------------------------------------------------------------------- durations
+
+
+class DurationCache:
+    """Sound lengths keyed by (path, size, modification time), so a refresh only runs ffprobe
+    on new or changed files.
+
+    Kept in memory, and in *file* (if given) between runs. The file is treated as untrusted:
+    anything unexpected in it is ignored, and a damaged file just means re-reading lengths.
+    """
+
+    VERSION = 1
+    MAX_FILE_BYTES = 4 * 1024 * 1024
+    MAX_ENTRIES = 20000
+
+    def __init__(self, file: Path | None = None):
+        self.file = file
+        self._entries: dict[str, tuple[int, int, float]] = {}
+        self._loaded = file is None
+        self._dirty = False
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _valid(value) -> tuple[int, int, float] | None:
+        if not isinstance(value, list) or len(value) != 3:
+            return None
+        size, mtime_ns, duration = value
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (size, mtime_ns)):
+            return None
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+            return None
+        if not (math.isfinite(duration) and 0 <= duration < 10**7) or size < 0:
+            return None
+        return size, mtime_ns, float(duration)
+
+    def _load(self) -> None:
+        self._loaded = True
+        try:
+            if self.file.stat().st_size > self.MAX_FILE_BYTES:
+                return
+            data = json.loads(self.file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(data, dict) or data.get("version") != self.VERSION:
+            return
+        entries = data.get("entries")
+        if not isinstance(entries, dict):
+            return
+        for path, value in list(entries.items())[: self.MAX_ENTRIES]:
+            if isinstance(path, str) and len(path) < 4096 and (v := self._valid(value)):
+                self._entries[path] = v
+
+    def get(self, path: str, size: int, mtime_ns: int) -> float | None:
+        with self._lock:
+            if not self._loaded:
+                self._load()
+            hit = self._entries.get(path)
+        if hit is not None and hit[0] == size and hit[1] == mtime_ns:
+            return hit[2]
+        return None
+
+    def put(self, path: str, size: int, mtime_ns: int, duration: float) -> None:
+        with self._lock:
+            self._entries[path] = (size, mtime_ns, duration)
+            self._dirty = True
+
+    def keep_only(self, paths: set[str]) -> None:
+        """Forget files that are gone (after a full listing of the library)."""
+        with self._lock:
+            gone = [p for p in self._entries if p not in paths]
+            for p in gone:
+                del self._entries[p]
+            self._dirty = self._dirty or bool(gone)
+
+    def save(self) -> None:
+        """Write the cache file (atomically) if anything changed. Errors are ignored."""
+        with self._lock:
+            if self.file is None or not self._dirty:
+                return
+            entries = dict(list(self._entries.items())[-self.MAX_ENTRIES :])
+            self._dirty = False
+        data = {"version": self.VERSION, "entries": {p: list(v) for p, v in entries.items()}}
+        part = self.file.with_name(self.file.name + ".part")
+        try:
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            part.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(part, self.file)
+        except OSError:
+            with contextlib.suppress(OSError):
+                part.unlink()
+
+
+_session_cache = DurationCache()  # used when no cache is given: this session only
+
+
 # --------------------------------------------------------------------------- sounds
 
 
-def list_library(directory: Path, with_duration: bool = True) -> list[LibraryItem]:
-    """Sounds in the library and its subfolders: top level first, then each folder by name."""
+def list_library(
+    directory: Path, with_duration: bool = True, cache: DurationCache | None = None
+) -> list[LibraryItem]:
+    """Sounds in the library and its subfolders: top level first, then each folder by name.
+
+    Lengths come from *cache* when the file hasn't changed since it was last read.
+    """
     if not Path(directory).is_dir():
         return []
+    cache = cache if cache is not None else _session_cache
     items = []
+    seen: set[str] = set()
     for folder, entry in _walk(directory):
         p = Path(entry.path)
         if (
@@ -163,9 +272,18 @@ def list_library(directory: Path, with_duration: bool = True) -> list[LibraryIte
         st = entry.stat(follow_symlinks=False)
         duration = None
         if with_duration:
-            with contextlib.suppress(audio.AudioError):
-                duration = audio.probe_duration(p)
+            key = os.path.abspath(p)
+            seen.add(key)
+            duration = cache.get(key, st.st_size, st.st_mtime_ns)
+            if duration is None:
+                with contextlib.suppress(audio.AudioError):
+                    duration = audio.probe_duration(p)
+                    cache.put(key, st.st_size, st.st_mtime_ns, duration)
         items.append(LibraryItem(p, st.st_size, st.st_mtime, duration, folder))
+    if with_duration:
+        if cache is not _session_cache:
+            cache.keep_only(seen)
+        cache.save()
     return sorted(items, key=lambda i: (i.folder.casefold(), i.name.casefold()))
 
 

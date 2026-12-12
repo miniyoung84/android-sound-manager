@@ -2,6 +2,7 @@
 
 import subprocess
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -222,3 +223,146 @@ def test_import_into_a_folder_and_library_folder(tmp_path):
     assert library.library_folder(out, lib) == "Cartoons"
     assert library.library_folder(lib / "top.mp3", lib) == ""
     assert library.library_folder(mp3, lib) is None  # not in the library
+
+
+# --------------------------------------------------------------------------- sound lengths
+
+
+def count_probes(monkeypatch):
+    probed = []
+
+    def fake_probe(path):
+        probed.append(path.name)
+        return 12.5
+
+    monkeypatch.setattr(audio, "probe_duration", fake_probe)
+    return probed
+
+
+def test_refresh_only_reads_lengths_of_new_or_changed_files(tmp_path, monkeypatch):
+    import os
+
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "a.mp3").write_bytes(b"a")
+    (lib / "b.ogg").write_bytes(b"b")
+    probed = count_probes(monkeypatch)
+    cache = library.DurationCache()
+
+    items = library.list_library(lib, cache=cache)
+    assert sorted(probed) == ["a.mp3", "b.ogg"] and {i.duration for i in items} == {12.5}
+    probed.clear()
+    items = library.list_library(lib, cache=cache)
+    assert probed == [] and {i.duration for i in items} == {12.5}  # nothing ran ffprobe
+
+    (lib / "b.ogg").write_bytes(b"changed")
+    os.utime(lib / "b.ogg", ns=(2_000_000_000 * 10**9, 2_000_000_000 * 10**9))
+    (lib / "c.m4a").write_bytes(b"c")
+    library.list_library(lib, cache=cache)
+    assert sorted(probed) == ["b.ogg", "c.m4a"]
+
+
+def test_lengths_are_remembered_between_runs(tmp_path, monkeypatch):
+    lib, cache_file = tmp_path / "lib", tmp_path / "app" / "durations.json"
+    lib.mkdir()
+    (lib / "a.mp3").write_bytes(b"a")
+    probed = count_probes(monkeypatch)
+    library.list_library(lib, cache=library.DurationCache(cache_file))
+    assert cache_file.is_file() and probed == ["a.mp3"]
+
+    probed.clear()
+    items = library.list_library(lib, cache=library.DurationCache(cache_file))  # a new session
+    assert probed == [] and items[0].duration == 12.5
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "not json",
+        "[]",
+        '{"version": 99, "entries": {}}',
+        '{"version": 1, "entries": []}',
+        '{"version": 1, "entries": {"X": "nope"}}',
+        '{"version": 1, "entries": {"X": [1, 2, -5]}}',
+        '{"version": 1, "entries": {"X": [1, 2, NaN]}}',
+        '{"version": 1, "entries": {"X": [true, 2, 3]}}',
+    ],
+)
+def test_a_damaged_lengths_file_is_ignored(tmp_path, monkeypatch, content):
+    lib, cache_file = tmp_path / "lib", tmp_path / "durations.json"
+    lib.mkdir()
+    (lib / "a.mp3").write_bytes(b"a")
+    cache_file.write_text(content.replace("X", str(lib / "a.mp3").replace("\\", "\\\\")))
+    probed = count_probes(monkeypatch)
+    items = library.list_library(lib, cache=library.DurationCache(cache_file))
+    assert probed == ["a.mp3"] and items[0].duration == 12.5  # read again, no crash
+
+
+# --------------------------------------------------------------------------- downloads
+
+
+class FakeYoutubeDL:
+    """Stands in for yt_dlp.YoutubeDL: "downloads" a local file, no network."""
+
+    source = None
+    after = None
+
+    def __init__(self, opts):
+        self.opts = opts
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def extract_info(self, url, download=True):
+        home = Path(self.opts["paths"]["home"])
+        home.mkdir(parents=True, exist_ok=True)
+        dest = home / f"A Song [abc123]{self.source.suffix}"
+        dest.write_bytes(self.source.read_bytes())
+        if self.after:
+            self.after()
+        return {"duration": 3, "requested_downloads": [{"filepath": str(dest)}]}
+
+
+def test_download_converts_with_our_own_ffmpeg(tmp_path, monkeypatch):
+    import yt_dlp
+
+    opus = make_media(
+        tmp_path / "src.webm", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "libopus"
+    )
+    FakeYoutubeDL.source, FakeYoutubeDL.after = opus, None
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    out = youtube.download_audio("https://example.com/watch?v=abc123", tmp_path / "lib")
+    assert out == tmp_path / "lib" / "A Song [abc123].m4a"
+    assert audio.audio_codec(out) == "aac"
+    opts = youtube.build_options(tmp_path, tmp_path)
+    assert opts["postprocessors"] == [] and opts["fixup"] == "never"
+
+
+def test_cancel_after_the_download_skips_the_conversion(tmp_path, monkeypatch):
+    import yt_dlp
+
+    opus = make_media(
+        tmp_path / "src.webm", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "libopus"
+    )
+    cancel = threading.Event()
+    FakeYoutubeDL.source, FakeYoutubeDL.after = opus, cancel.set  # cancel pressed meanwhile
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    converted = []
+    monkeypatch.setattr(audio, "extract_best", lambda *a: converted.append(a))
+    with pytest.raises(youtube.Cancelled):
+        youtube.download_audio("https://example.com/x", tmp_path / "lib", cancel=cancel)
+    assert converted == [] and list((tmp_path / "lib").iterdir()) == []
+
+
+def test_cancel_stops_post_processing_hooks(tmp_path):
+    import yt_dlp
+
+    cancel = threading.Event()
+    hook = youtube.build_options(tmp_path, tmp_path, cancel=cancel)["postprocessor_hooks"][0]
+    hook({"status": "started"})
+    cancel.set()
+    with pytest.raises(yt_dlp.utils.DownloadCancelled):
+        hook({"status": "started"})

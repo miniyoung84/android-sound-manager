@@ -29,6 +29,7 @@ class WaveformView(QWidget):
         self.start = 0.0
         self.end = 0.0
         self.playhead: float | None = None
+        self.placeholder = "Loading waveform…"  # shown until the peaks arrive
         self._drag: str | None = None  # "start", "end", "move", "new"
         self._anchor = 0.0
         self._move_offset = 0.0
@@ -52,6 +53,10 @@ class WaveformView(QWidget):
         self.update()
         if emit:
             self.selection_changed.emit(self.start, self.end)
+
+    def set_placeholder(self, text: str) -> None:
+        self.placeholder = text
+        self.update()
 
     def set_playhead(self, seconds: float | None) -> None:
         self.playhead = seconds
@@ -99,7 +104,7 @@ class WaveformView(QWidget):
                 p.drawLine(QPointF(x + 0.5, mid - half), QPointF(x + 0.5, mid + half))
         else:
             p.setPen(pal.color(QPalette.ColorRole.PlaceholderText))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Loading waveform…")
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.placeholder)
 
         if self.duration > 0:
             p.setPen(QPen(ACCENT, 2))

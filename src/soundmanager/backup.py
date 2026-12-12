@@ -40,6 +40,7 @@ from .adb import (
     valid_subfolder,
 )
 from .journal import Journal
+from .procs import check_cancelled
 
 FORMAT = "sound-manager-backup"
 VERSION = 1
@@ -571,6 +572,7 @@ def restore(
     undo = undo if undo is not None else RestoreUndo(dev.phone_id)
     with open_backup(backup) as zf, tempfile.TemporaryDirectory(prefix="asm-restore-") as tmp:
         for ref, size, name in plan.uploads:
+            check_cancelled()  # between sounds: each one is either fully on the phone or not
             local = Path(tmp) / safe_local_name(name)
             extract_sound(zf, ref, size, local)
             # The phone also refuses to replace anything; if it finds the name taken after all
@@ -579,10 +581,12 @@ def restore(
             plan.remote[(ref.folder, ref.file.lower())] = remote
             local.unlink()
     for key, _old, ref in plan.defaults:
+        check_cancelled()  # between settings: each change is journaled and goes into *undo*
         old = phone_sounds.set_default(dev, key, plan.phone_path(ref), journal)
         for k, v in old.items():
             undo.settings.setdefault(k, v)
     for contact_id, ref in plan.contacts:
+        check_cancelled()
         old_uri = phone_contacts.set_contact_ringtone(dev, contact_id, plan.phone_path(ref))
         undo.contacts.setdefault(contact_id, old_uri)
     return undo

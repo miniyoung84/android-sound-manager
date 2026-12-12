@@ -17,6 +17,7 @@ from soundmanager import (  # noqa: E402
     phone_apps,
     phone_contacts,
     phone_sounds,
+    procs,
     sound_links,
 )
 from soundmanager.journal import Journal  # noqa: E402
@@ -894,3 +895,125 @@ def test_replacing_a_sound_moves_what_used_it(window, monkeypatch, tmp_path):
     panel.upload_paths([str(local)])
     assert wait_until(lambda: len(texts) == 2 and not window.runner.busy)
     assert "tone.mp3: the ringtone for 1 contact and your default ringtone" in texts[1]
+
+
+# --------------------------------------------------------------------------- closing
+
+
+def two_step_task(window, label="the restore"):
+    """Submit a two-step task and wait until step one runs; returns (steps_run, finish_step_one)."""
+    steps, started, release = [], threading.Event(), threading.Event()
+
+    def work():
+        steps.append(1)
+        started.set()
+        release.wait(10)  # step one (say, an upload) is still running when the user closes
+        procs.check_cancelled()
+        steps.append(2)
+
+    window.runner.submit(work, label=label)
+    assert started.wait(5)
+    return steps, release
+
+
+def test_closing_asks_and_stops_after_the_current_step(window, monkeypatch):
+    steps, release = two_step_task(window)
+    window.runner.submit(lambda: steps.append("queued"))  # never starts
+    asked = []
+    monkeypatch.setattr(mw, "_message", lambda _p, _t, text, **k: asked.append(text) or True)
+    window.show()
+    window.close()
+    assert asked and asked[0].startswith("The restore is still running. Stop it and close?")
+    assert window.isVisible()  # waits for the step it's on; the phone is never left half-done
+    assert "Stopping" in window.statusBar().currentMessage()
+    release.set()
+    assert wait_until(lambda: not window.isVisible(), 5000)
+    assert wait_until(lambda: not window.runner.busy, 5000)
+    assert steps == [1]  # the second step and the queued task never ran
+    assert window.runner.join(5)  # the worker thread ended...
+    assert window.runner._thread.daemon  # ...and could never have kept the app's process alive
+
+
+def test_closing_can_be_called_off(window, monkeypatch):
+    steps, release = two_step_task(window, label="the upload")
+    monkeypatch.setattr(mw, "_message", lambda *a, **k: False)
+    window.show()
+    window.close()
+    assert window.isVisible()
+    release.set()
+    assert wait_until(lambda: steps == [1, 2] and not window.runner.busy)
+    assert not window.runner.cancelled
+
+
+def test_routine_reads_dont_hold_up_closing(window, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    window.runner.submit(lambda: (started.set(), release.wait(10)))  # e.g. a phone listing
+    assert started.wait(5)
+    asked = []
+    monkeypatch.setattr(mw, "_message", lambda *a, **k: asked.append(a) or True)
+    window.show()
+    window.close()
+    assert not window.isVisible() and asked == []
+    release.set()
+
+
+def test_process_exits_while_a_task_is_still_running(tmp_path):
+    """Python must not wait for a worker thread at exit (the app used to stay alive)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import soundmanager
+
+    script = tmp_path / "exit_test.py"
+    script.write_text(
+        "import threading, time\n"
+        "from PySide6.QtCore import QCoreApplication\n"
+        "app = QCoreApplication([])\n"
+        "from soundmanager.ui.tasks import TaskRunner\n"
+        "runner = TaskRunner(print)\n"
+        "started = threading.Event()\n"
+        "runner.submit(lambda: (started.set(), time.sleep(120)))\n"
+        "assert started.wait(10)\n"
+        "runner.shutdown()\n"
+        "print('closing')\n"
+    )
+    src = str(Path(soundmanager.__file__).resolve().parents[1])
+    env = dict(
+        os.environ, PYTHONPATH=os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")]))
+    )
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "closing" in proc.stdout
+
+
+def test_phone_app_builds_on_its_own_thread_then_installs_with_phone_steps(window, monkeypatch):
+    built, installs = threading.Event(), []
+    release = threading.Event()
+
+    def slow_build(kind=None):
+        built.set()
+        release.wait(10)
+
+    monkeypatch.setattr(companion, "needs_build", lambda *a, **k: True)
+    monkeypatch.setattr(companion, "build", slow_build)
+    monkeypatch.setattr(companion, "install", lambda dev, apk: installs.append(apk))
+    monkeypatch.setattr(mw, "_message", lambda *a, **k: True)
+    window.install_phone_app()
+    assert built.wait(5)
+    assert window.app_runner.busy and not window.media_runner.busy
+    # The library keeps working meanwhile (it used to wait for the whole build).
+    ran = []
+    window.media_runner.submit(lambda: ran.append(1))
+    assert wait_until(lambda: ran == [1])
+    assert window.media_runner.waiting_text() is None
+    assert window.app_runner.waiting_text() == "Waiting for the phone app build to finish…"
+    release.set()
+    assert wait_until(lambda: installs and not window._app_busy)

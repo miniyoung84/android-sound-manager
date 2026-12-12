@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from . import procs
 from .tools import find_tool
 
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+PROBE_TIMEOUT = 30.0  # seconds; ffprobe only reads a file's header
+MAX_SAMPLE_RATE = 48000  # what phones play everywhere; higher rates gain nothing for ringtones
 
 # Output container -> ffmpeg encoder arguments. All of these play on Android.
 ENCODERS: dict[str, list[str]] = {
@@ -50,46 +53,112 @@ def _file_arg(path: Path) -> str:
     return "file:" + str(Path(path).resolve())
 
 
-def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
-        creationflags=_NO_WINDOW,
-    )
+def ffmpeg_timeout(duration: float | None) -> float:
+    """A generous time limit for one ffmpeg run over *duration* seconds of audio: two minutes
+    plus real time (ffmpeg is usually 20-100x faster than real time, even with Normalize)."""
+    if duration is None or not math.isfinite(duration) or duration < 0:
+        duration = 3600.0
+    return 120.0 + min(duration, 4 * 3600.0)
+
+
+def _run(cmd: list[str], timeout: float, text: bool = True) -> subprocess.CompletedProcess:
+    name = Path(cmd[0]).stem
+    try:
+        proc = procs.run(cmd, timeout=timeout, text=text)
+    except subprocess.TimeoutExpired:
+        raise AudioError(f"{name} took too long (over {int(timeout)} s) and was stopped.") from None
+    except OSError as exc:
+        raise AudioError(f"Couldn't start {name}: {exc}") from exc
     if proc.returncode != 0:
-        tail = "\n".join(proc.stderr.strip().splitlines()[-5:])
-        raise AudioError(f"{Path(cmd[0]).stem} failed: {tail}")
+        err = proc.stderr if text else (proc.stderr or b"").decode("utf-8", "replace")
+        tail = "\n".join((err or "").strip().splitlines()[-5:])
+        raise AudioError(f"{name} failed: {tail}")
     return proc
 
 
-def _ffmpeg(*args: str) -> None:
-    _run([find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", *args])
+def _ffmpeg(*args: str, duration: float | None = None) -> None:
+    _run([find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", *args], ffmpeg_timeout(duration))
 
 
 def _probe(path: Path, *args: str) -> dict:
-    out = _run([find_tool("ffprobe"), "-v", "error", *args, "-of", "json", _file_arg(path)]).stdout
+    cmd = [find_tool("ffprobe"), "-v", "error", *args, "-of", "json", _file_arg(path)]
+    out = _run(cmd, PROBE_TIMEOUT).stdout
     try:
-        return json.loads(out)
+        data = json.loads(out)
     except ValueError as exc:
         raise AudioError(f"Couldn't read {Path(path).name}") from exc
+    if not isinstance(data, dict):
+        raise AudioError(f"Couldn't read {Path(path).name}")
+    return data
 
 
 def probe_duration(path: Path) -> float:
     try:
-        return float(_probe(path, "-show_entries", "format=duration")["format"]["duration"])
+        duration = float(_probe(path, "-show_entries", "format=duration")["format"]["duration"])
     except (KeyError, TypeError, ValueError) as exc:
         raise AudioError(f"No duration found for {Path(path).name}") from exc
+    if not math.isfinite(duration) or duration < 0:
+        raise AudioError(f"No duration found for {Path(path).name}")
+    return duration
+
+
+@dataclass(frozen=True)
+class StreamInfo:
+    codec: str | None  # None: the file has no audio
+    sample_rate: int | None
+    channels: int | None
+    duration: float | None
+
+
+def _positive_int(value) -> int | None:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def stream_info(path: Path) -> StreamInfo:
+    """The first audio stream's codec, sample rate and channels, and the file's duration."""
+    data = _probe(
+        path,
+        "-select_streams", "a:0",
+        "-show_entries", "stream=codec_name,sample_rate,channels:format=duration",
+    )  # fmt: skip
+    streams = data.get("streams") or []
+    stream = streams[0] if isinstance(streams, list) and streams else {}
+    stream = stream if isinstance(stream, dict) else {}
+    fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
+    try:
+        duration = float(fmt.get("duration"))
+        duration = duration if math.isfinite(duration) and duration >= 0 else None
+    except (TypeError, ValueError):
+        duration = None
+    codec = stream.get("codec_name")
+    return StreamInfo(
+        codec if isinstance(codec, str) else None,
+        _positive_int(stream.get("sample_rate")),
+        _positive_int(stream.get("channels")),
+        duration,
+    )
 
 
 def audio_codec(path: Path) -> str | None:
     """Codec name of the first audio stream, or None if the file has no audio."""
-    streams = _probe(path, "-select_streams", "a:0", "-show_entries", "stream=codec_name")
-    streams = streams.get("streams") or []
-    return streams[0].get("codec_name") if streams else None
+    return stream_info(path).codec
+
+
+def output_args(info: StreamInfo) -> list[str]:
+    """Keep re-encoded audio phone-friendly: at most 48 kHz and stereo.
+
+    Loudness normalization (loudnorm) works at 192 kHz internally and outputs that rate unless
+    told otherwise, which some phones can't play (and makes files several times bigger).
+    """
+    rate = min(info.sample_rate or MAX_SAMPLE_RATE, MAX_SAMPLE_RATE)
+    args = ["-ar", str(rate)]
+    if info.channels is not None and info.channels > 2:
+        args += ["-ac", "2"]
+    return args
 
 
 def _encoder_args(dst: Path) -> list[str]:
@@ -103,28 +172,42 @@ def _encoder_args(dst: Path) -> list[str]:
 
 def extract_audio(src: Path, dst: Path) -> Path:
     """Strip the audio track out of a video (or re-encode any audio file) into *dst*."""
+    info = stream_info(src)
+    if info.codec is None:
+        raise AudioError(f"{Path(src).name} has no audio track.")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    _ffmpeg("-i", _file_arg(src), "-vn", "-map", "0:a:0", *_encoder_args(dst), _file_arg(dst))
+    _ffmpeg(
+        "-i", _file_arg(src), "-vn", "-map", "0:a:0",
+        *_encoder_args(dst), *output_args(info), _file_arg(dst),
+        duration=info.duration,
+    )  # fmt: skip
     return dst
 
 
 def best_audio_suffix(src: Path) -> tuple[str, bool]:
     """Pick an output container for *src*'s audio: (suffix, can_copy_without_re_encoding)."""
-    codec = audio_codec(src)
-    if codec is None:
+    return _best_suffix(stream_info(src), src)
+
+
+def _best_suffix(info: StreamInfo, src: Path) -> tuple[str, bool]:
+    if info.codec is None:
         raise AudioError(f"{Path(src).name} has no audio track.")
-    if codec in COPYABLE:
-        return COPYABLE[codec], True
+    if info.codec in COPYABLE:
+        return COPYABLE[info.codec], True
     return ".m4a", False
 
 
 def extract_best(src: Path, dst_without_suffix: Path) -> Path:
     """Extract *src*'s audio, copying it untouched when the codec allows, else as AAC (.m4a)."""
-    suffix, copy = best_audio_suffix(src)
+    info = stream_info(src)
+    suffix, copy = _best_suffix(info, src)
     dst = dst_without_suffix.with_name(dst_without_suffix.name + suffix)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    codec_args = ["-c:a", "copy"] if copy else _encoder_args(dst)
-    _ffmpeg("-i", _file_arg(src), "-vn", "-map", "0:a:0", *codec_args, _file_arg(dst))
+    codec_args = ["-c:a", "copy"] if copy else [*_encoder_args(dst), *output_args(info)]
+    _ffmpeg(
+        "-i", _file_arg(src), "-vn", "-map", "0:a:0", *codec_args, _file_arg(dst),
+        duration=info.duration,
+    )  # fmt: skip
     return dst
 
 
@@ -136,33 +219,20 @@ def waveform_peaks(path: Path, buckets: int = 2000) -> tuple[list[float], float]
     """
     duration = probe_duration(path)
     rate = int(max(200, min(8000, 2_000_000 / max(duration, 0.1))))
-    proc = subprocess.run(
-        [
-            find_tool("ffmpeg"),
-            "-hide_banner",
-            "-nostdin",
-            "-v",
-            "error",
-            "-i",
-            _file_arg(path),
-            "-map",
-            "0:a:0",
-            "-ac",
-            "1",
-            "-ar",
-            str(rate),
-            "-f",
-            "s16le",
-            "pipe:1",
-        ],  # fmt: skip
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        creationflags=_NO_WINDOW,
-    )
-    if proc.returncode != 0:
-        raise AudioError(f"Couldn't read the audio in {Path(path).name}")
+    cmd = [
+        find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error",
+        "-i", _file_arg(path), "-map", "0:a:0", "-ac", "1", "-ar", str(rate),
+        "-f", "s16le", "pipe:1",
+    ]  # fmt: skip
+    try:
+        proc = _run(cmd, ffmpeg_timeout(duration), text=False)
+    except AudioError as exc:
+        if "took too long" in str(exc):
+            raise
+        raise AudioError(f"Couldn't read the audio in {Path(path).name}") from exc
+    data = proc.stdout or b""
     samples = array("h")
-    samples.frombytes(proc.stdout[: len(proc.stdout) // 2 * 2])
+    samples.frombytes(data[: len(data) // 2 * 2])
     if sys.byteorder != "little":
         samples.byteswap()
     if not samples:
@@ -189,12 +259,23 @@ def build_filters(spec: EditSpec, clip_duration: float) -> list[str]:
     return filters
 
 
-def export(src: Path, dst: Path, spec: EditSpec) -> Path:
-    """Render *src* with *spec* applied into *dst* (format chosen from its extension)."""
-    total = probe_duration(src)
-    end = min(spec.end, total) if spec.end is not None else total
+def export(src: Path, dst: Path, spec: EditSpec, max_length: float | None = None) -> Path:
+    """Render *src* with *spec* applied into *dst* (format chosen from its extension).
+
+    With *max_length*, at most that many seconds from the start of the selection are rendered
+    (used for previews; the fade-out is left off when the end is cut).
+    """
+    info = stream_info(src)
+    if info.codec is None:
+        raise AudioError(f"{Path(src).name} has no audio track.")
+    if info.duration is None:
+        raise AudioError(f"No duration found for {Path(src).name}")
+    end = min(spec.end, info.duration) if spec.end is not None else info.duration
     if end <= spec.start:
         raise AudioError("Edit end must be after start")
+    if max_length is not None and end - spec.start > max_length:
+        end = spec.start + max_length
+        spec = replace(spec, fade_out=0.0)
 
     args = ["-ss", f"{spec.start:.3f}", "-to", f"{end:.3f}", "-i", _file_arg(src)]
     args += ["-vn", "-map", "0:a:0"]
@@ -202,5 +283,8 @@ def export(src: Path, dst: Path, spec: EditSpec) -> Path:
     if filters:
         args += ["-af", ",".join(filters)]
     dst.parent.mkdir(parents=True, exist_ok=True)
-    _ffmpeg(*args, *_encoder_args(dst), _file_arg(dst))
+    _ffmpeg(
+        *args, *_encoder_args(dst), *output_args(info), _file_arg(dst),
+        duration=end - spec.start,
+    )  # fmt: skip
     return dst

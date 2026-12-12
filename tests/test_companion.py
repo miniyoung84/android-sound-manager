@@ -127,3 +127,32 @@ def test_build_without_java_explains(monkeypatch, tmp_path):
     monkeypatch.setenv("PROGRAMFILES", str(tmp_path))
     with pytest.raises(companion.CompanionError, match="Android Studio"):
         companion.find_java_home()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="gradlew.bat is Windows-only")
+def test_build_timeout_stops_gradle_and_its_java(tmp_path, monkeypatch):
+    """gradlew.bat runs Java and waits for it; on a timeout both must be stopped, at once."""
+    import subprocess
+    import sys
+    import time
+
+    from test_procs import SLEEPER, gone, wait_for_pid
+
+    root = make_project(tmp_path)
+    script, pid_file = tmp_path / "fake_java.py", tmp_path / "java.pid"
+    script.write_text(SLEEPER)
+    (root / "gradlew.bat").write_text(
+        f'@echo off\r\n"{sys.executable}" "{script}" "{pid_file}"\r\n'
+    )
+    java_home = tmp_path / "jdk"
+    (java_home / "bin").mkdir(parents=True)
+    (java_home / "bin" / "java.exe").write_bytes(b"")
+    monkeypatch.setenv("JAVA_HOME", str(java_home))
+    monkeypatch.setattr(companion, "BUILD_TIMEOUT", 2)
+
+    started = time.monotonic()
+    with pytest.raises(companion.CompanionError, match="too long") as info:
+        companion.build(root, "debug")
+    assert isinstance(info.value.__cause__, subprocess.TimeoutExpired)
+    assert time.monotonic() - started < 6
+    assert gone(wait_for_pid(pid_file))  # the "Java" Gradle started isn't left running
