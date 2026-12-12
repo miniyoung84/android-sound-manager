@@ -43,17 +43,23 @@ def to_storage_path(remote: str) -> str:
     return remote
 
 
-# adb error text that means the phone went away (unplugged, rebooted, USB debugging revoked).
-_DISCONNECT_MARKERS = (
-    "not found",
-    "no devices",
-    "device offline",
-    "device unauthorized",
-    "closed",
-    "protocol fault",
-    "connection reset",
-    "transport",
-    "timed out",
+# Errors from the adb program itself that mean the phone went away (unplugged, rebooted, USB
+# debugging revoked, Wi-Fi dropped). Only adb's own messages count: they start with "adb:" or
+# "error:" (lower case), unlike output from a command on the phone ("sh: cmd: ... not found").
+_ADB_PREFIX = r"^(?:adb: |error: |failed to get feature set: )+"
+_DISCONNECT_RE = re.compile(
+    "|".join(
+        (
+            _ADB_PREFIX + r".*(?i:device '[^']*' not found|device not found|device offline"
+            r"|device unauthorized|device still authorizing|no devices/emulators found"
+            r"|protocol fault|connection reset|broken pipe)",
+            _ADB_PREFIX + r"(?:.*: )?closed\.?$",
+            # Raised by _run below when adb hangs or is cut off.
+            r"^adb timed out \(",
+            r"^The connection to the phone was interrupted\.",
+        )
+    ),
+    re.MULTILINE,
 )
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -65,8 +71,8 @@ class AdbError(RuntimeError):
 
 
 def is_disconnect_error(exc: BaseException) -> bool:
-    text = str(exc).lower()
-    return isinstance(exc, AdbError) and any(m in text for m in _DISCONNECT_MARKERS)
+    """True when adb itself reports the phone is gone, never for a phone-side command's error."""
+    return isinstance(exc, AdbError) and _DISCONNECT_RE.search(str(exc)) is not None
 
 
 def valid_subfolder(subfolder: str) -> bool:
@@ -128,17 +134,43 @@ def safe_local_name(name: str) -> str:
     return cleaned[:200]
 
 
+# Text-direction controls: they can make a name display differently from what it is
+# ("tone<U+202E>3pm.exe" shows as "toneexe.mp3"). Other invisible formatting characters are
+# allowed, since names use them legitimately: the zero-width joiner (U+200D) inside family and
+# profession emoji, soft hyphens, the tags in some flag emoji.
+BIDI_CONTROLS = frozenset(
+    [
+        "\u061c",
+        "\u200e",
+        "\u200f",
+        *map(chr, range(0x202A, 0x202F)),
+        *map(chr, range(0x2066, 0x206A)),
+    ]
+)
+
+
+def has_hidden_controls(text: str) -> bool:
+    """True if *text* has control characters (newlines, tabs, ...) or text-direction controls."""
+    return any(c in BIDI_CONTROLS or unicodedata.category(c) == "Cc" for c in text)
+
+
 def valid_phone_file_name(name: str) -> bool:
-    """A plain, visible file name for a sound folder: no paths, no control or invisible
-    formatting characters (e.g. right-to-left overrides that disguise a name), and no leading
-    dot or trailing space/dot."""
+    """A plain, visible file name for a sound folder: no paths, no control characters or
+    text-direction controls (which can disguise a name), and no leading dot or trailing
+    space/dot."""
     return (
         0 < len(name) <= 200
         and not name.startswith(".")
         and not name.endswith((" ", "."))
         and not any(c in name for c in "/\\")
-        and not any(unicodedata.category(c) in ("Cc", "Cf") for c in name)
+        and not has_hidden_controls(name)
     )
+
+
+def display_name(text: str) -> str:
+    """*text* (a name from the phone) safe to show: control and text-direction characters are
+    replaced with "�" so they can't break lines or disguise the name."""
+    return "".join("\ufffd" if has_hidden_controls(c) else c for c in text)
 
 
 def name_key(name: str) -> str:
@@ -197,7 +229,12 @@ class Device:
 
     @property
     def label(self) -> str:
-        name = self.model.replace("_", " ") or self.serial
+        """What to call the phone on screen. Never its serial: over USB that is the phone's
+        serial number, and over Wi-Fi adb's own connection name contains it too."""
+        name = self.model.replace("_", " ")
+        if not name:
+            host = wireless_host(self.serial)
+            name = f"Phone at {host}" if host else "Phone"
         return name if self.ready else f"{name} ({self.state})"
 
 
@@ -225,8 +262,10 @@ class RemoteFile:
 # --------------------------------------------------------------------------- adb plumbing
 
 
-def _run(args: list[str], timeout: float = 60) -> str:
+def _run(args: list[str], timeout: float = 60, input: str | None = None) -> str:
+    """Run adb with *args*. *input* is sent to its standard input (else it gets none)."""
     cmd = [find_tool("adb"), *args]
+    stdin = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
     try:
         proc = subprocess.run(
             cmd,
@@ -235,8 +274,8 @@ def _run(args: list[str], timeout: float = 60) -> str:
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
             creationflags=_NO_WINDOW,
+            **stdin,
         )
     except subprocess.TimeoutExpired:
         # Name only the adb command: arguments can be private (a pairing code, a serial).
@@ -275,6 +314,13 @@ def parse_devices(output: str) -> list[Device]:
             Device(parts[0], parts[1], extras.get("model", ""), extras.get("product", ""))
         )
     return devices
+
+
+def wireless_host(serial: str) -> str | None:
+    """The IP address of an "ip:port" Wi-Fi connection, else None (including adb's own
+    "adb-<serial>-..._adb-tls-connect._tcp" names, which contain the phone's serial number)."""
+    m = re.fullmatch(r"\[([0-9A-Fa-f:.%\w-]+)\]:\d{1,5}|([0-9.]+):\d{1,5}", serial)
+    return (m.group(1) or m.group(2)) if m else None
 
 
 def is_wireless_serial(serial: str) -> bool:
@@ -418,7 +464,9 @@ def pair(address: str, code: str) -> None:
     if not re.fullmatch(r"\d{6}", code):
         raise AdbError("The pairing code is the 6 digits shown on the phone.")
     try:
-        out = _run(["pair", format_address(host, port), code], timeout=30)
+        # Without a code on the command line, `adb pair` asks for it and reads one line from
+        # standard input; this keeps the code out of the process list other programs can read.
+        out = _run(["pair", format_address(host, port)], timeout=30, input=code + "\n")
     except AdbError as exc:
         # adb on Windows can print "protocol fault" after pairing worked; the caller checks by
         # connecting, so only report errors that clearly mean the pairing failed.
@@ -458,6 +506,12 @@ def disconnect(serial: str) -> None:
     if not is_wireless_serial(serial):
         raise AdbError("Only Wi-Fi connections can be disconnected here.")
     _run(["disconnect", serial], timeout=15)
+
+
+# A `find` test that leaves out any path with a newline in it. File listings are read line by
+# line, so a file named "a.mp3<newline>b" would otherwise read as a different file "a.mp3".
+# (The pattern is built by the phone's shell: "*", a newline, "*".)
+FIND_NO_NEWLINES = "! -path \"$(printf '*\\n*')\""
 
 
 def parse_stat_listing(output: str) -> list[RemoteFile]:
@@ -502,18 +556,33 @@ class AdbDevice:
         """Files in the sound folder *remote_dir* and its subfolders (up to
         MAX_SUBFOLDER_DEPTH deep). Hidden files and anything in a hidden folder are skipped.
         Sorted with the top-level files first, then each subfolder in name order."""
-        d = shlex.quote(remote_dir)
-        out = self.shell(
-            f"[ -d {d} ] && find {d} -maxdepth {MAX_SUBFOLDER_DEPTH + 1} -type f "
-            f"-exec stat -c '%s|%Y|%n' {{}} + ; true"
-        )
         prefix = remote_dir.rstrip("/") + "/"
         files = [
             f
-            for f in parse_stat_listing(out)
+            for f in self._find_files(remote_dir, MAX_SUBFOLDER_DEPTH + 1)
             if f.path.startswith(prefix) and is_in_sound_folder(f.path)
         ]
         return sorted(files, key=lambda f: (f.subfolder.lower(), f.name.lower()))
+
+    def list_all(self, remote_dir: str) -> list[RemoteFile]:
+        """Every visible file under the sound folder *remote_dir*, however deep (up to 32
+        levels) and whatever its folders are called. Lets a backup report the files list_dir
+        leaves out; these paths are not validated, so never act on them, only show them."""
+        prefix = remote_dir.rstrip("/") + "/"
+        return [
+            f
+            for f in self._find_files(remote_dir, 32)
+            if f.path.startswith(prefix)
+            and not any(p.startswith(".") for p in f.path[len(prefix) :].split("/"))
+        ]
+
+    def _find_files(self, remote_dir: str, depth: int) -> list[RemoteFile]:
+        d = shlex.quote(remote_dir)
+        out = self.shell(
+            f"[ -d {d} ] && find {d} -maxdepth {int(depth)} -type f {FIND_NO_NEWLINES} "
+            f"-exec stat -c '%s|%Y|%n' {{}} + ; true"
+        )
+        return parse_stat_listing(out)
 
     def remote_size(self, remote: str) -> int | None:
         out = self.shell(f"stat -c %s {shlex.quote(remote)} 2>/dev/null; true").strip()

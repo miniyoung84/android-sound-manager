@@ -26,9 +26,12 @@ from pathlib import Path, PurePosixPath
 
 from . import phone_contacts, phone_sounds
 from .adb import (
+    MAX_SUBFOLDER_DEPTH,
     SOUND_FOLDERS,
     STORAGE_ROOT,
     AdbDevice,
+    display_name,
+    has_hidden_controls,
     name_key,
     safe_local_name,
     split_sound_path,
@@ -253,10 +256,40 @@ class BackupSummary:
     contacts: int = 0
     skipped_contacts: int = 0  # ringtone outside the sound folders or built in
     skipped_defaults: list[str] = field(default_factory=list)  # keys using built-in sounds
+    # Sounds that couldn't be backed up: (where, e.g. "Ringtones/a/b.mp3", and why). Names are
+    # made safe to show (see adb.display_name).
+    skipped_files: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _name_problem(file: str) -> str:
+    """Why a sound's name (after its subfolder, "Games/a.mp3") can't go into a backup."""
+    *folders, name = file.split("/")
+    if len(folders) > MAX_SUBFOLDER_DEPTH:
+        return f"it's more than {MAX_SUBFOLDER_DEPTH} folders deep"
+    for part, what in [*((f, "a folder name") for f in folders), (name, "its name")]:
+        if part.startswith("."):
+            return f"{what} starts with a dot"
+        if part.endswith((" ", ".")):
+            return f"{what} ends with a dot or space"
+        if has_hidden_controls(part):
+            return f"{what} has hidden control characters in it"
+        if "\\" in part:
+            return f"{what} has a backslash in it"
+        if len(part) > 200:
+            return f"{what} is too long"
+    return "its name can't be used"
+
+
+def _skip(summary: BackupSummary, folder: str, file: str, why: str) -> None:
+    summary.skipped_files.append((display_name(f"{folder}/{file}"), why))
 
 
 def create_backup(dev: AdbDevice, dest: Path) -> BackupSummary:
-    """Write a backup of *dev* to *dest* (written to a temp file, then moved into place)."""
+    """Write a backup of *dev* to *dest* (written to a temp file, then moved into place).
+
+    Sounds that can't be backed up (a name that can't be restored safely, too large, too deeply
+    nested) are left out and listed in the summary's skipped_files, never silently dropped.
+    """
     summary = BackupSummary()
     files: list[dict] = []
     defaults: dict[str, dict | None] = {}
@@ -265,15 +298,23 @@ def create_backup(dev: AdbDevice, dest: Path) -> BackupSummary:
     with tempfile.TemporaryDirectory(prefix="asm-backup-") as tmp:
         try:
             with zipfile.ZipFile(part, "w") as zf:
+                too_large = f"it's larger than {MAX_FILE_BYTES // 2**20} MB"
                 for folder, remote_dir in SOUND_FOLDERS.items():
-                    for f in dev.list_dir(remote_dir):
+                    listed = dev.list_dir(remote_dir)
+                    for f in listed:
+                        file = f.path[len(remote_dir) + 1 :]
                         ref = ref_for_path(f.path)
                         if ref is None or not valid_sound_file(ref.file):
+                            _skip(summary, folder, file, _name_problem(file))
+                            continue
+                        if f.size > MAX_FILE_BYTES:
+                            _skip(summary, folder, file, too_large)
                             continue
                         local = dev.pull(f.path, Path(tmp))
                         size = local.stat().st_size
-                        if size > MAX_FILE_BYTES:
+                        if size > MAX_FILE_BYTES:  # grew since it was listed
                             local.unlink()
+                            _skip(summary, folder, file, too_large)
                             continue
                         # Audio is already compressed: store it as-is.
                         zf.write(local, ref.entry, compress_type=zipfile.ZIP_STORED)
@@ -281,6 +322,13 @@ def create_backup(dev: AdbDevice, dest: Path) -> BackupSummary:
                         files.append({"folder": folder, "file": ref.file, "size": size})
                         summary.files += 1
                         summary.bytes += size
+                    # Files list_dir can't offer: too deep, or in a folder whose name can't be
+                    # used. Only reported; they are never read or put in the backup.
+                    seen = {f.path for f in listed}
+                    for f in dev.list_all(remote_dir):
+                        if f.path not in seen:
+                            file = f.path[len(remote_dir) + 1 :]
+                            _skip(summary, folder, file, _name_problem(file))
                 saved = {(f["folder"], f["file"].lower()) for f in files}
 
                 def in_backup(ref: SoundRef | None) -> bool:

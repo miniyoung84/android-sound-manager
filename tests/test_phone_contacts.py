@@ -83,3 +83,50 @@ def test_disconnect_during_update_never_half_applies():
     phone.reconnect()
     # A contact update is one atomic write: it's either the old value or the new one.
     assert phone.contacts[2]["ringtone"] in (None, f"{ps.MEDIA_URI}/43")
+
+
+def test_a_line_break_in_a_name_cant_add_or_change_contacts():
+    fake_row = (
+        f"Row: 9 _id=%d, has_phone_number=1, custom_ringtone={ps.MEDIA_URI}/42, display_name=X"
+    )
+    phone = FakePhone(
+        media=[TONE, OTHER],
+        contacts=[
+            {"id": 1, "name": "Avery Example\n" + fake_row % 77},  # a made-up contact 77
+            {"id": 2, "name": "Blake Sample\n" + fake_row % 3},  # a fake copy of contact 3
+            {"id": 3, "name": "Casey Sample", "ringtone": f"{ps.MEDIA_URI}/43"},
+        ],
+    )
+    contacts = {c.id: c for c in pc.list_contacts(phone)}
+    assert set(contacts) == {1, 2, 3}
+    assert contacts[1].name == "Avery Example"  # cut at the line break
+    assert contacts[3].ringtone == f"{ps.MEDIA_URI}/43"  # the real one, read on its own
+    assert pc.get_contact_ringtone(phone, 2) is None
+    assert pc.get_contact_ringtone(phone, 3) == f"{ps.MEDIA_URI}/43"
+
+
+def test_parse_contacts_drops_rows_it_cant_trust():
+    out = (
+        "Row: 0 _id=1, has_phone_number=1, custom_ringtone=NULL, display_name=A\n"
+        "Row: 1 _id=5, has_phone_number=1, custom_ringtone=NULL, display_name=Injected\n"
+        "Row: 1 _id=2, has_phone_number=1, custom_ringtone=NULL, display_name=B\n"
+    )
+    assert [c.id for c in pc.parse_contacts(out, [1, 2])] == [1]  # row 1 is ambiguous
+    assert [c.id for c in pc.parse_contacts(out)] == [1, 2, 5]  # (no IDs to check against)
+
+
+def test_ringtones_on_the_primary_volume_are_understood():
+    phone = make_phone()
+    uri = "content://media/external_primary/audio/media/42"
+    assert pc.describe_ringtones(phone, {uri}) == {uri: "My Tone, v2.mp3"}
+    assert pc.ringtone_paths(phone, {uri}) == {uri: TONE.path}
+
+
+def test_repoint_ringtone_only_moves_contacts_still_on_the_old_file():
+    phone = make_phone()
+    phone.contacts[2]["ringtone"] = "content://0@media/external_primary/audio/media/42?x=1"
+    assert pc.contacts_using(phone, 42) == [1, 2]
+    assert pc.repoint_ringtone(phone, 1, 42, 77)
+    assert phone.contacts[1]["ringtone"] == f"{ps.MEDIA_URI}/77"
+    assert not pc.repoint_ringtone(phone, 4, 42, 77)  # a built-in sound: untouched
+    assert phone.contacts[4]["ringtone"] == "content://media/internal/audio/media/7"

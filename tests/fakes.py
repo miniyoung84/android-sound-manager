@@ -107,9 +107,9 @@ class FakePhone:
             case ["am", "broadcast", "-a", _, "-d", uri]:
                 self.rescanned.append(uri)
                 return "Broadcast completed: result=0\n"
-            case ["content", "query", "--uri", uri, "--projection", _, *rest]:
+            case ["content", "query", "--uri", uri, "--projection", projection, *rest]:
                 if uri.startswith(pc.CONTACTS_URI):
-                    return self._query_contacts(uri)
+                    return self._query_contacts(uri, projection)
                 return self._query_media(uri, rest)
             case ["content", "update", "--uri", uri, "--bind", binding]:
                 contact_id = int(uri.rsplit("/", 1)[1])
@@ -143,12 +143,14 @@ class FakePhone:
             f"Row: {i} _id={r.id}, title={r.title}, _data={r.path}\n" for i, r in enumerate(rows)
         )
 
-    def _query_contacts(self, uri):
+    def _query_contacts(self, uri, projection):
         rows = list(self.contacts.values())
         if m := re.search(r"/contacts/(\d+)$", uri):
             rows = [c for c in rows if c["id"] == int(m.group(1))]
         if not rows:
             return "No result found.\n"
+        if projection == "_id":
+            return "".join(f"Row: {i} _id={c['id']}\n" for i, c in enumerate(rows))
         return "".join(
             f"Row: {i} _id={c['id']}, has_phone_number={1 if c.get('phone', True) else 0}, "
             f"custom_ringtone={c.get('ringtone') or 'NULL'}, display_name={c['name']}\n"

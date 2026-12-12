@@ -2,6 +2,7 @@
 
 import os
 import threading
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -16,11 +17,16 @@ from soundmanager import (  # noqa: E402
     phone_apps,
     phone_contacts,
     phone_sounds,
+    sound_links,
 )
 from soundmanager.journal import Journal  # noqa: E402
 from soundmanager.ui import contacts_panel as cp  # noqa: E402
 from soundmanager.ui import main_window as mw  # noqa: E402
 from soundmanager.ui.tasks import TaskRunner  # noqa: E402
+
+# The real functions, kept before the window fixture replaces them, for tests that need them.
+REAL_RECOVER_PENDING = phone_sounds.recover_pending
+REAL_SET_DEFAULT = phone_sounds.set_default
 
 
 @pytest.fixture(scope="module")
@@ -95,6 +101,11 @@ def window(app, monkeypatch, tmp_path):
 
     monkeypatch.setattr(phone_sounds, "set_default", fake_set)
     monkeypatch.setattr(phone_sounds, "recover_pending", lambda dev, journal: None)
+    monkeypatch.setattr(  # nothing uses the phone's files (see test_sound_links.py)
+        sound_links,
+        "find_links",
+        lambda dev, paths: {p: sound_links.SoundLinks(p, 1) for p in paths},
+    )
     monkeypatch.setattr(phone_sounds, "repair_titles", lambda dev: 0)
     monkeypatch.setattr(adb.AdbDevice, "cleanup_partial_uploads", lambda self: None)
     monkeypatch.setattr(phone_contacts, "list_contacts", lambda dev: list(CONTACTS))
@@ -765,3 +776,121 @@ def test_phone_folder_filter_offers_parent_folders_and_shows_what_is_inside(wind
     assert names() == ["star.ogg"]
     combo.setCurrentIndex(combo.findData(""))
     assert names() == ["tone.mp3"]
+
+
+def test_wifi_reconnect_repairs_a_change_interrupted_earlier(window, monkeypatch):
+    """The journal follows the phone (its own ID), not the Wi-Fi address it reconnects on."""
+    from fakes import TONE, FakePhone
+
+    phone = FakePhone(settings={"ringtone": "content://old"}, media=[TONE])
+    phone.serial = "PHONE-ID-1"  # (the fake's phone_id is its serial)
+    keys = ("ringtone", "ringtone_CONSTANT_PATH", "ringtone_set")
+    before = {k: phone.settings.get(k) for k in keys}
+    phone.disconnect_after_writes = 1  # half-applied when the connection dropped
+    with pytest.raises(adb.AdbError):
+        REAL_SET_DEFAULT(phone, "ringtone", "/sdcard/Ringtones/My Tone, v2.mp3", window.journal)
+    assert window.journal.load("PHONE-ID-1") is not None
+    phone.reconnect()
+
+    monkeypatch.setattr(phone_sounds, "recover_pending", REAL_RECOVER_PENDING)
+    monkeypatch.setattr(adb.AdbDevice, "shell", lambda self, cmd, timeout=60: phone.shell(cmd))
+    wifi = adb.Device("192.168.1.20:41234", "device", "SM_X1", phone_id="PHONE-ID-1")
+    assert wifi.serial != wifi.key
+    window._on_devices([wifi])
+    assert wait_until(lambda: window.journal.load("PHONE-ID-1") is None and not window.runner.busy)
+    assert {k: phone.settings.get(k) for k in keys} == before
+
+
+def test_repairs_made_during_a_task_are_shown(window, monkeypatch):
+    shown = []
+    monkeypatch.setattr(mw, "_message", lambda _p, title, text, **k: shown.append((title, text)))
+    window.journal.add_note("A sound change interrupted by a disconnect was rolled back.")
+    window.runner.submit(lambda: None)
+    assert wait_until(lambda: shown)
+    assert shown == [("Repaired", "A sound change interrupted by a disconnect was rolled back.")]
+
+
+def test_backup_dialog_lists_sounds_it_couldnt_save(window, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        mw.QFileDialog, "getSaveFileName", lambda *a, **k: (str(tmp_path / "b.zip"), "")
+    )
+    summary = backup.BackupSummary(
+        files=3,
+        skipped_files=[
+            ("Ringtones/odd.", "its name ends with a dot or space"),
+            ("Alarms/A/B/C/D/x.ogg", "it's more than 3 folders deep"),
+        ],
+    )
+    monkeypatch.setattr(backup, "create_backup", lambda dev, path: summary)
+    shown = []
+    monkeypatch.setattr(mw, "_message", lambda _p, _t, text, **k: shown.append(text))
+    window.backup_phone()
+    assert wait_until(lambda: shown and not window.runner.busy)
+    assert "Saved 3 sound(s)" in shown[0]
+    assert "2 sound(s) couldn't be backed up:" in shown[0]
+    assert "Alarms/A/B/C/D/x.ogg: it's more than 3 folders deep" in shown[0]
+
+
+def test_backups_start_in_the_real_documents_folder():
+    from PySide6.QtCore import QStandardPaths
+
+    where = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    assert mw._documents_dir() == Path(where)
+
+
+def test_delete_says_what_uses_the_sound(window, monkeypatch):
+    links = sound_links.SoundLinks(FILE.path, 5, ("notification_sound",), (1, 2))
+    monkeypatch.setattr(sound_links, "find_links", lambda dev, paths: {FILE.path: links})
+    deleted, questions = [], []
+    monkeypatch.setattr(adb.AdbDevice, "delete", lambda self, path: deleted.append(path))
+    monkeypatch.setattr(mw, "_message", lambda _p, _t, text, **k: questions.append(text) or False)
+    panel = window.panels[0]
+    panel.table.selectRow(0)
+    panel.delete()
+    assert wait_until(lambda: questions and not window.runner.busy)
+    assert (
+        "“tone.mp3” is the ringtone for 2 contacts and your default notification sound."
+        in questions[0]
+    )
+    assert "go back to the phone's default" in questions[0]
+    assert deleted == []  # declined
+
+    monkeypatch.setattr(mw, "_message", lambda *a, **k: True)
+    panel.delete()
+    assert wait_until(lambda: deleted and not window.runner.busy)
+    assert deleted == [FILE.path]
+
+
+def test_replacing_a_sound_moves_what_used_it(window, monkeypatch, tmp_path):
+    links = sound_links.SoundLinks(FILE.path, 5, ("ringtone",), (1,))
+    monkeypatch.setattr(sound_links, "find_links", lambda dev, paths: {FILE.path: links})
+    relinked, shown = [], []
+
+    def relink(dev, old, new_path, journal):
+        relinked.append((old, new_path))
+        return sound_links.Relinked(["your default ringtone"])
+
+    monkeypatch.setattr(sound_links, "relink", relink)
+    monkeypatch.setattr(adb.AdbDevice, "push", lambda self, p, d: f"{d}/{p.name}")
+    monkeypatch.setattr(mw, "_message", lambda _p, title, *a, **k: shown.append(title) or True)
+    local = tmp_path / "tone.mp3"
+    local.write_bytes(b"x")
+    panel = window.panels[0]
+    panel.upload_paths([str(local)])
+    assert wait_until(lambda: relinked and not window.runner.busy)
+    assert shown == ["Replace files?"]
+    assert relinked == [(links, "/sdcard/Ringtones/tone.mp3")]
+    assert "Moved to the new version" in window.statusBar().currentMessage()
+
+    # The phone drops while the links are being moved: the user hears which may be lost.
+    def drop(dev, old, new_path, journal):
+        exc = adb.AdbError("adb: device 'FAKE1' not found")
+        exc.relinked = sound_links.Relinked([], old)
+        raise exc
+
+    monkeypatch.setattr(sound_links, "relink", drop)
+    texts = []
+    monkeypatch.setattr(mw, "_message", lambda _p, _t, text, **k: texts.append(text) or True)
+    panel.upload_paths([str(local)])
+    assert wait_until(lambda: len(texts) == 2 and not window.runner.busy)
+    assert "tone.mp3: the ringtone for 1 contact and your default ringtone" in texts[1]

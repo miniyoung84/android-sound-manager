@@ -13,7 +13,22 @@ def test_parse_devices_handles_ready_and_unauthorized():
     devices = parse_devices(out)
     assert [d.serial for d in devices] == ["R5XX00TEST1", "emulator-5554"]
     assert devices[0].ready and devices[0].label == "SM F966U"
-    assert not devices[1].ready and devices[1].label == "emulator-5554 (unauthorized)"
+    assert not devices[1].ready and devices[1].label == "Phone (unauthorized)"
+
+
+def test_device_label_never_shows_the_serial():
+    from soundmanager.adb import Device
+
+    # Over USB the adb serial is the phone's serial number; adb's own Wi-Fi names contain it.
+    for serial in ("R5XX00TEST1", "adb-R5XX00TEST1-AbCdEf._adb-tls-connect._tcp"):
+        for state in ("unauthorized", "offline", "device"):
+            assert "R5XX00TEST1" not in Device(serial, state).label
+    assert Device("adb-R5XX00TEST1-AbCdEf._adb-tls-connect._tcp", "offline").label == (
+        "Phone (offline)"
+    )
+    assert Device("192.168.1.20:41234", "offline").label == "Phone at 192.168.1.20 (offline)"
+    assert Device("[fe80::1]:41234", "unauthorized").label == "Phone at fe80::1 (unauthorized)"
+    assert Device("192.168.1.20:41234", "offline", "SM_X1").label == "SM X1 (offline)"
 
 
 def test_parse_devices_ignores_daemon_noise():
@@ -164,3 +179,76 @@ def test_delete_removes_emptied_subfolders_but_never_the_sound_folder():
         dev.delete("/sdcard/Notifications/../DCIM/x.jpg")
     with pytest.raises(AdbError):
         dev.delete("/sdcard/Notifications/.hidden/x.ogg")
+
+
+def test_list_dir_leaves_out_names_with_line_breaks():
+    # The phone's `find` drops any path with a newline in it, so "x.mp3<newline>foo" can never be
+    # read back as the different file "x.mp3"; anything else that doesn't check out is dropped.
+    dev = _device(
+        "10|1700000000|/sdcard/Ringtones/ok.mp3\n"
+        "11|1700000000|/sdcard/DCIM/elsewhere.jpg\n"
+        "12|1700000000|/sdcard/Ringtones/../DCIM/x.jpg\n"
+        "foo\n"
+    )
+    assert [f.name for f in dev.list_dir("/sdcard/Ringtones")] == ["ok.mp3"]
+    command = dev.shell.commands[0]
+    assert """! -path "$(printf '*\\n*')\"""" in command
+    assert command.index("! -path") < command.index("-exec")
+
+
+def test_list_all_sees_deep_files_but_nothing_hidden():
+    dev = _device(
+        "10|1700000000|/sdcard/Ringtones/A/B/C/D/deep.ogg\n"
+        "11|1700000000|/sdcard/Ringtones/bad. /x.ogg\n"
+        "12|1700000000|/sdcard/Ringtones/.thumbnails/x.ogg\n"
+        "13|1700000000|/sdcard/Alarms/other.ogg\n"
+    )
+    files = dev.list_all("/sdcard/Ringtones")
+    assert sorted(f.path for f in files) == [
+        "/sdcard/Ringtones/A/B/C/D/deep.ogg",
+        "/sdcard/Ringtones/bad. /x.ogg",
+    ]
+    assert "! -path" in dev.shell.commands[0]
+
+
+def test_invisible_formatting_is_allowed_but_not_direction_controls():
+    from soundmanager.adb import display_name, valid_phone_file_name, valid_subfolder
+
+    assert valid_phone_file_name("family 👨\u200d👩\u200d👧.mp3")  # zero-width joiners
+    assert valid_phone_file_name("sound\u00adtrack.mp3")  # soft hyphen
+    assert valid_subfolder("Fun\u200dStuff")
+    for bidi in ("\u200e", "\u200f", "\u061c", "\u202a", "\u202e", "\u2066", "\u2069"):
+        assert not valid_phone_file_name(f"tone{bidi}.mp3"), repr(bidi)
+    assert display_name("tone\u202e3pm.exe\nx") == "tone\ufffd3pm.exe\ufffdx"
+
+
+def test_disconnect_errors_are_only_adbs_own():
+    from soundmanager.adb import AdbError, is_disconnect_error
+
+    gone = [
+        "adb: device 'R5XX00TEST1' not found",
+        "error: device '192.168.1.20:41234' not found",
+        "error: no devices/emulators found",
+        "adb: device offline",
+        "error: device unauthorized.\nThis adb server's $ADB_VENDOR_KEYS is not set",
+        "error: closed",
+        "adb: error: failed to read copy response: connection reset by peer",
+        "adb: error: failed to get feature set: device 'x' not found",
+        "error: protocol fault (couldn't read status): Connection reset by peer",
+        "adb timed out (shell).",
+        "The connection to the phone was interrupted.",
+    ]
+    for text in gone:
+        assert is_disconnect_error(AdbError(text)), text
+    not_gone = [
+        "sh: cmd: inaccessible or not found",
+        "rm: /sdcard/Ringtones/x: No such file or directory",
+        "Error while accessing provider:media",
+        "/system/bin/sh: settings: not found",
+        "Refusing to upload outside the sound folders",
+        "A command on the phone failed (exit code 1).",
+        "sh: error: closed",
+    ]
+    for text in not_gone:
+        assert not is_disconnect_error(AdbError(text)), text
+    assert not is_disconnect_error(RuntimeError("error: closed"))

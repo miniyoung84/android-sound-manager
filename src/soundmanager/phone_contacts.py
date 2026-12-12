@@ -9,20 +9,29 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections import Counter
 from dataclasses import dataclass
 
 from .adb import AdbDevice, AdbError, is_in_sound_folder
-from .phone_sounds import MEDIA_URI, find_media, parse_media_rows
+from .phone_sounds import (
+    INTERNAL_MEDIA_URI,
+    MEDIA_URI,
+    external_media_id,
+    find_media,
+    parse_media_rows,
+)
 
 CONTACTS_URI = "content://com.android.contacts/contacts"
-INTERNAL_MEDIA_URI = "content://media/internal/audio/media"
 
 # display_name is projected last so commas inside names can't confuse the parser.
 _PROJECTION = "_id:has_phone_number:custom_ringtone:display_name"
 _ROW = re.compile(
-    r"^Row: \d+ _id=(\d+), has_phone_number=(\w*), custom_ringtone=(.*?), display_name=(.*)$"
+    r"^Row: (\d+) _id=(\d+), has_phone_number=(\w*), custom_ringtone=(.*?), display_name=(.*)$"
 )
-_MEDIA_URI_RE = re.compile(r"^content://(?:\d+@)?media/(external|internal)/audio/media/(\d+)")
+_ID_ROW = re.compile(r"^Row: \d+ _id=(\d+)$")
+_MEDIA_URI_RE = re.compile(
+    r"^content://(?:\d+@)?media/(external|internal)(?:_primary)?/audio/media/(\d+)"
+)
 
 
 @dataclass(frozen=True)
@@ -37,37 +46,92 @@ def _null(value: str) -> str | None:
     return None if value in ("", "NULL") else value
 
 
-def parse_contacts(output: str) -> list[Contact]:
-    contacts = []
+def _rows(output: str) -> list[tuple[int, Contact]]:
+    """(row number, contact) for each line that looks like a row, in output order."""
+    rows = []
     for line in output.splitlines():
         m = _ROW.match(line.strip())
         if m:
-            contacts.append(
-                Contact(
-                    id=int(m.group(1)),
-                    name=_null(m.group(4)) or "(no name)",
-                    has_phone=m.group(2) == "1",
-                    ringtone=_null(m.group(3)),
-                )
+            contact = Contact(
+                id=int(m.group(2)),
+                name=_null(m.group(5)) or "(no name)",
+                has_phone=m.group(3) == "1",
+                ringtone=_null(m.group(4)),
             )
-    return sorted(contacts, key=lambda c: c.name.casefold())
+            rows.append((int(m.group(1)), contact))
+    return rows
+
+
+def parse_contacts(output: str, ids: list[int] | None = None) -> list[Contact]:
+    """Contacts from a `content query`, sorted by name.
+
+    The output is one line per row, so a name with a line break in it could add a made-up
+    "row". With *ids* (the contact IDs from a separate query that returns nothing else, so
+    nothing in it can be faked), only rows for those IDs are kept, and an ID or row number
+    that shows up twice is dropped as ambiguous (list_contacts reads those one by one).
+    """
+    rows = _rows(output)
+    if ids is not None:
+        known = set(ids)
+        id_count = Counter(c.id for _n, c in rows)
+        row_count = Counter(n for n, _c in rows)
+        rows = [
+            (n, c)
+            for n, c in rows
+            if c.id in known and id_count[c.id] == 1 and row_count[n] == 1 and n < len(ids)
+        ]
+    return sorted((c for _n, c in rows), key=lambda c: c.name.casefold())
+
+
+def _contact_ids(dev: AdbDevice) -> list[int]:
+    out = dev.shell(f"content query --uri {CONTACTS_URI} --projection _id")
+    return [int(m.group(1)) for line in out.splitlines() if (m := _ID_ROW.match(line.strip()))]
+
+
+def _read_contact(dev: AdbDevice, contact_id: int) -> Contact | None:
+    """One contact, or None if it doesn't exist. Only the first line of the output is used:
+    the contact's own row always starts there, so nothing in its name can replace it."""
+    out = dev.shell(
+        f"content query --uri {CONTACTS_URI}/{int(contact_id)} --projection {_PROJECTION}"
+    )
+    rows = _rows(out.strip().split("\n", 1)[0])
+    return rows[0][1] if rows and rows[0][1].id == int(contact_id) else None
 
 
 def list_contacts(dev: AdbDevice) -> list[Contact]:
-    return parse_contacts(
-        dev.shell(f"content query --uri {CONTACTS_URI} --projection {_PROJECTION}")
-    )
+    ids = _contact_ids(dev)
+    out = dev.shell(f"content query --uri {CONTACTS_URI} --projection {_PROJECTION}")
+    contacts = parse_contacts(out, ids)
+    # Contacts dropped as ambiguous (their row was imitated in another contact's name).
+    missing = set(ids) - {c.id for c in contacts}
+    for contact_id in sorted(missing & {c.id for _n, c in _rows(out)}):
+        if (c := _read_contact(dev, contact_id)) is not None:
+            contacts.append(c)
+    return sorted(contacts, key=lambda c: c.name.casefold())
 
 
 def get_contact_ringtone(dev: AdbDevice, contact_id: int) -> str | None:
-    rows = parse_contacts(
-        dev.shell(
-            f"content query --uri {CONTACTS_URI}/{int(contact_id)} --projection {_PROJECTION}"
-        )
-    )
-    if not rows:
+    contact = _read_contact(dev, contact_id)
+    if contact is None:
         raise AdbError("That contact no longer exists on the phone.")
-    return rows[0].ringtone
+    return contact.ringtone
+
+
+def contacts_using(dev: AdbDevice, media_id: int) -> list[int]:
+    """IDs of the contacts whose ringtone is the shared-storage sound with this MediaStore ID."""
+    return sorted(
+        c.id for c in list_contacts(dev) if external_media_id(c.ringtone) == int(media_id)
+    )
+
+
+def repoint_ringtone(dev: AdbDevice, contact_id: int, old_id: int, new_id: int) -> bool:
+    """Move a contact's ringtone from the sound with MediaStore ID *old_id* to *new_id* (the
+    same file after it was replaced). Only if it still points at *old_id*, so a change made
+    meanwhile is never overwritten. One atomic write. Returns True if it was changed."""
+    if external_media_id(get_contact_ringtone(dev, contact_id)) != int(old_id):
+        return False
+    _write_ringtone(dev, contact_id, ringtone_uri(new_id))
+    return True
 
 
 def ringtone_uri(media_id: int) -> str:

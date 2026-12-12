@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,19 @@ def default_dir() -> Path:
 class Journal:
     def __init__(self, directory: Path | None = None):
         self.directory = directory or default_dir()
+        # Messages for the user about repairs made in the middle of another task (in memory
+        # only). Background tasks add them; the window shows them.
+        self._notes: list[str] = []
+        self._lock = threading.Lock()
+
+    def add_note(self, text: str) -> None:
+        with self._lock:
+            self._notes.append(text)
+
+    def take_notes(self) -> list[str]:
+        with self._lock:
+            notes, self._notes = self._notes, []
+        return notes
 
     def _path(self, serial: str) -> Path:
         # Hash the serial so the file name doesn't reveal it.
