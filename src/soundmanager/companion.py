@@ -14,6 +14,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import procs
 from .adb import AdbDevice, AdbError
 
 PACKAGE = "com.androidsoundmanager.app"
@@ -32,8 +33,6 @@ SOURCE_PATHS = (
     Path("gradle/libs.versions.toml"),
 )
 BUILD_TIMEOUT = 30 * 60
-
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class CompanionError(RuntimeError):
@@ -165,18 +164,8 @@ def build(android_dir: Path = ANDROID_DIR, kind: str | None = None) -> Path:
         "-q",
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=android_dir,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=BUILD_TIMEOUT,
-            stdin=subprocess.DEVNULL,
-            creationflags=_NO_WINDOW,
-        )
+        # Stopped together with Gradle's Java on a timeout or when the app closes.
+        proc = procs.run(cmd, cwd=android_dir, env=env, text=True, timeout=BUILD_TIMEOUT)
     except subprocess.TimeoutExpired as exc:
         raise CompanionError("Building the phone app took too long and was stopped.") from exc
     except OSError as exc:

@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import adb, library, youtube
+from .. import adb, library, procs, youtube
 from .common import (
     TOP_LEVEL,
     DropTable,
@@ -55,10 +55,13 @@ class _Progress(QObject):
 
 
 class LibraryPanel(QWidget):
-    def __init__(self, main: MainWindow, directory: Path):
+    def __init__(
+        self, main: MainWindow, directory: Path, durations: library.DurationCache | None = None
+    ):
         super().__init__()
         self.main = main
         self.directory = directory
+        self.durations = durations  # remembers sound lengths (None: this session only)
         self.all_items: list[library.LibraryItem] = []  # everything, subfolders included
         self.items: list[library.LibraryItem] = []  # the rows shown (the folder filter applied)
         self._cancel: threading.Event | None = None
@@ -185,7 +188,8 @@ class LibraryPanel(QWidget):
             w.setEnabled(not busy)
         self.table.setAcceptDrops(not busy)
 
-    def _run(self, fn, on_done=None, on_error=None) -> None:
+    def _run(self, fn, on_done=None, on_error=None, label: str | None = None) -> None:
+        """Run *fn* on the media thread; *label* names it if the app is closed meanwhile."""
         self._set_busy(True)
 
         def done(result):
@@ -200,7 +204,19 @@ class LibraryPanel(QWidget):
             else:
                 self.main.show_error(exc)
 
-        self.main.media_runner.submit(fn, done, failed)
+        on_start = None
+        waiting = self.main.media_runner.waiting_text()
+        if waiting and label:  # queued behind other work: say so until it starts
+            before = self.main.statusBar().currentMessage()
+            self.main.status(waiting, 0)
+
+            def on_start():
+                if before:
+                    self.main.status(before, 0)
+                else:
+                    self.main.statusBar().clearMessage()
+
+        self.main.media_runner.submit(fn, done, failed, label=label, on_start=on_start)
 
     def _selected(self) -> list[library.LibraryItem]:
         rows = sorted({i.row() for i in self.table.selectedIndexes()})
@@ -209,10 +225,11 @@ class LibraryPanel(QWidget):
     # ------------------------------------------------------------------ listing
 
     def refresh(self, select: Path | None = None, show_folder: str | None = None) -> None:
-        directory = self.directory
+        directory, durations = self.directory, self.durations
 
         def work():
-            return library.list_library(directory), library.list_folders(directory)
+            items = library.list_library(directory, cache=durations)
+            return items, library.list_folders(directory)
 
         self._run(work, lambda result: self._populate(*result, select, show_folder))
 
@@ -305,6 +322,7 @@ class LibraryPanel(QWidget):
 
         def work():
             for it in selected:
+                procs.check_cancelled()
                 moved.append(library.move_to_folder(it.path, directory, folder))
 
         def done(_):
@@ -316,7 +334,7 @@ class LibraryPanel(QWidget):
             self.main.show_error(exc)
             self.refresh()
 
-        self._run(work, done, failed)
+        self._run(work, done, failed, label="the move")
 
     # ------------------------------------------------------------------ import
 
@@ -363,6 +381,7 @@ class LibraryPanel(QWidget):
             ),
             done,
             failed,
+            label="the download",
         )
 
     def update_downloader(self) -> None:
@@ -385,7 +404,7 @@ class LibraryPanel(QWidget):
             else:
                 self.main.status(f"Downloader updated {old} → {new}. Restart the app to use it.", 0)
 
-        self._run(youtube.update_downloader, done)
+        self._run(youtube.update_downloader, done, label="the downloader update")
 
     def cancel(self) -> None:
         if self._cancel is not None:
@@ -412,6 +431,7 @@ class LibraryPanel(QWidget):
 
         def work():
             for p in files:
+                procs.check_cancelled()  # between files: each is either imported or not
                 added.append(library.import_file(p, directory, folder))
 
         def done(_):
@@ -424,7 +444,7 @@ class LibraryPanel(QWidget):
                 self.refresh(select=added[-1])
 
         self.main.status("Importing…", 0)
-        self._run(work, done, failed)
+        self._run(work, done, failed, label="the import")
 
     # ------------------------------------------------------------------ actions
 
@@ -470,9 +490,11 @@ class LibraryPanel(QWidget):
         self.stop()
         # The edited copy is saved next to the original, in the same folder.
         dialog = EditorDialog(self.main, selected[0].path, selected[0].path.parent, self)
-        if dialog.exec() and dialog.saved_path is not None:
-            self.main.status(f"Saved {dialog.saved_path.name} to the library.")
-            self.refresh(select=dialog.saved_path)
+        accepted = dialog.exec()  # the dialog deletes itself once closed
+        saved = dialog.saved_path
+        if accepted and saved is not None:
+            self.main.status(f"Saved {saved.name} to the library.")
+            self.refresh(select=saved)
 
     def open_folder(self) -> None:
         """Open the folder shown (the library itself when showing all) in Explorer."""

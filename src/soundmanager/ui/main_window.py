@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import adb, backup, companion, library, phone_sounds
+from .. import adb, backup, companion, library, phone_sounds, procs
 from ..journal import Journal
 from ..tools import tool_status
 from .app_sounds_panel import AppSoundsPanel
@@ -49,6 +49,8 @@ from .wifi_dialog import WifiDialog
 AUDIO_FILTER = "Audio files (" + " ".join(f"*{e}" for e in AUDIO_EXTENSIONS) + ");;All files (*)"
 DEFAULT_LIBRARY = library.DEFAULT_LIBRARY
 DEVICE_POLL_MS = 2500
+# On close, how long to wait for a running step (an upload, a setting) to finish before quitting.
+STOP_WAIT_MS = 30000
 
 # Phone folder tab -> sound type in phone_sounds.SOUND_KEYS, and its human name.
 FOLDER_SOUND = {
@@ -180,7 +182,7 @@ class FolderPanel(PhonePanel):
             if token == self._refresh_token:  # ignore results from an older refresh
                 self._populate(*result)
 
-        self.run(work, done)
+        self.run(work, done, label=None)
 
     def _populate(self, files, keys, defaults) -> None:
         self.all_files, self.keys, self.defaults = files, keys, defaults
@@ -409,6 +411,7 @@ class FolderPanel(PhonePanel):
 
         def work():
             for p, remote_dir in targets:
+                procs.check_cancelled()  # stop between files when the app closes
                 dev.push(p, remote_dir)
                 uploaded.append(p.name)
 
@@ -465,6 +468,11 @@ class MainWindow(QMainWindow):
         self.poller = TaskRunner(self._poll_failed, self, name="poll")
         # Downloads and conversions get their own thread so they never hold up phone actions.
         self.media_runner = TaskRunner(self.show_error, self, name="media")
+        # Building the phone app takes minutes; it gets a thread of its own so the library and
+        # the editor keep working meanwhile. (Installing it is a phone step, on `runner`.)
+        self.app_runner = TaskRunner(self.show_error, self, name="app")
+        self._closing = False
+        self._force_close = False
 
         self.device_combo = QComboBox()
         self.device_combo.setMinimumWidth(360)
@@ -504,7 +512,9 @@ class MainWindow(QMainWindow):
         top.addWidget(self.undo_restore_button)
 
         self.tabs = QTabWidget()
-        self.library_panel = LibraryPanel(self, library_dir or library.DEFAULT_LIBRARY)
+        # The real library remembers sound lengths between runs (not a test's temporary one).
+        durations = library.DurationCache(library.DURATION_CACHE_FILE) if not library_dir else None
+        self.library_panel = LibraryPanel(self, library_dir or library.DEFAULT_LIBRARY, durations)
         self.tabs.addTab(self.library_panel, "Library (PC)")
         self.panels: list[PhonePanel] = []
         for name, path in adb.SOUND_FOLDERS.items():
@@ -527,7 +537,7 @@ class MainWindow(QMainWindow):
         self.busy_label = QLabel("Working…")
         self.busy_label.hide()
         self.statusBar().addPermanentWidget(self.busy_label)
-        for r in (self.runner, self.media_runner):
+        for r in self.runners:
             r.busy_changed.connect(self._update_busy)
         self._update_top_buttons()
 
@@ -539,6 +549,7 @@ class MainWindow(QMainWindow):
         # Watch for phones being plugged in, unplugged, or authorized.
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self._poll_devices)
+        self._close_timer = QTimer(self)  # while closing: waits for the current step to end
         self.poll_timer.start(DEVICE_POLL_MS)
         self._poll_devices()
 
@@ -551,8 +562,13 @@ class MainWindow(QMainWindow):
     def folder_panel(self, folder: str) -> FolderPanel | None:
         return next((p for p in self.folder_panels if p.folder == folder), None)
 
+    @property
+    def runners(self) -> tuple[TaskRunner, ...]:
+        """The task runners whose work the user started (not the device poller)."""
+        return (self.runner, self.media_runner, self.app_runner)
+
     def _update_busy(self, _=None) -> None:
-        self.busy_label.setVisible(self.runner.busy or self.media_runner.busy)
+        self.busy_label.setVisible(any(r.busy for r in self.runners))
         self._update_top_buttons()
 
     def _update_top_buttons(self) -> None:
@@ -789,11 +805,6 @@ class MainWindow(QMainWindow):
         if not _message(self, "Phone app", question, ask=True):
             return
 
-        def work():
-            if build_first:
-                companion.build(kind=kind)
-            companion.install(dev, apk)
-
         def failed(exc):
             if not isinstance(exc, companion.SignatureMismatch):
                 self.show_error(exc)
@@ -806,14 +817,18 @@ class MainWindow(QMainWindow):
             if _message(self, "Phone app", question, ask=True):
                 self._phone_app_task(lambda: companion.reinstall(dev, apk), "Reinstalling")
 
+        build_kind = kind if build_first else None
         self._phone_app_task(
-            work, "Building and installing" if build_first else "Installing", failed
+            lambda: companion.install(dev, apk), "Installing", failed, build_kind=build_kind
         )
 
-    def _phone_app_task(self, work, doing: str, on_error=None) -> None:
+    def _phone_app_task(
+        self, install, doing: str, on_error=None, build_kind: str | None = None
+    ) -> None:
+        """Build the app first (with *build_kind*) on its own thread, then run *install* with
+        the other phone steps (so it never overlaps them)."""
         self._app_busy = True
         self._update_top_buttons()
-        self.status(f"{doing} the phone app…", 0)
 
         def finish():
             self._app_busy = False
@@ -829,7 +844,27 @@ class MainWindow(QMainWindow):
             finish()
             (on_error or self.show_error)(exc)
 
-        self.media_runner.submit(work, done, failed)
+        def install_step(_=None):
+            installing = f"{doing} the phone app…"
+            self.status(self.runner.waiting_text() or installing, 0)
+            self.runner.submit(
+                install,
+                done,
+                failed,
+                label="the phone app install",
+                on_start=lambda: self.status(installing, 0),
+            )
+
+        if build_kind is None:
+            install_step()
+            return
+        self.status("Building the phone app…", 0)
+        self.app_runner.submit(
+            lambda: companion.build(kind=build_kind),
+            install_step,
+            failed,
+            label="the phone app build",
+        )
 
     # ------------------------------------------------------------------ backup and restore
 
@@ -864,7 +899,9 @@ class MainWindow(QMainWindow):
                 )
             _message(self, "Backup saved", text)
 
-        self.runner.submit(lambda: backup.create_backup(dev, dest), done, self._task_failed)
+        self.runner.submit(
+            lambda: backup.create_backup(dev, dest), done, self._task_failed, label="the backup"
+        )
 
     def restore_phone(self) -> None:
         dev = self.device()
@@ -911,7 +948,10 @@ class MainWindow(QMainWindow):
                 self._task_failed(exc)
 
             self.runner.submit(
-                lambda: backup.restore(dev, source, plan, self.journal, undo), done, failed
+                lambda: backup.restore(dev, source, plan, self.journal, undo),
+                done,
+                failed,
+                label="the restore",
             )
 
         self.runner.submit(plan_work, planned, self._task_failed)
@@ -937,7 +977,10 @@ class MainWindow(QMainWindow):
             self.refresh_panels()
 
         self.runner.submit(
-            lambda: backup.undo_restore(dev, undo, self.journal), done, self._task_failed
+            lambda: backup.undo_restore(dev, undo, self.journal),
+            done,
+            self._task_failed,
+            label="undoing the restore",
         )
 
     def _task_failed(self, exc: BaseException) -> None:
@@ -950,10 +993,52 @@ class MainWindow(QMainWindow):
                 0,
             )
 
+    # ------------------------------------------------------------------ closing
+
     def closeEvent(self, event) -> None:
+        """Closing stops all background work, so nothing keeps running without a window.
+
+        If something the user started is still running, ask first. Work stops between steps:
+        a running phone step (an upload, a setting) is allowed to finish, so the phone is never
+        left half-changed; ffmpeg and Gradle are stopped at once.
+        """
+        if not self._closing:
+            label = next((t for r in self.runners if (t := r.first_label())), None)
+            if label is not None:
+                question = (
+                    f"{label[0].upper()}{label[1:]} is still running. Stop it and close?\n\n"
+                    "It stops after the step it's on, so nothing is left half-done."
+                )
+                if not _message(self, "Still working", question, ask=True):
+                    event.ignore()
+                    return
+            self._begin_closing()
+        if not self._force_close and any(r.running_label() for r in self.runners):
+            event.ignore()  # closes once the current step is done (see _begin_closing)
+            return
+        self._close_timer.stop()
+        for r in (*self.runners, self.poller):
+            r.shutdown()
+        procs.kill_all()  # any ffmpeg / Gradle still running
+        super().closeEvent(event)
+
+    def _begin_closing(self) -> None:
+        self._closing = True
         self.poll_timer.stop()
         self.library_panel.shutdown()  # cancels a running download
-        self.runner.shutdown()
-        self.poller.shutdown()
-        self.media_runner.shutdown()
-        super().closeEvent(event)
+        for r in (*self.runners, self.poller):
+            r.cancel()
+        if not any(r.running_label() for r in self.runners):
+            return
+        self.centralWidget().setEnabled(False)
+        self.status("Stopping after the current step…", 0)
+        self._close_timer.timeout.connect(
+            lambda: None if any(r.running_label() for r in self.runners) else self.close()
+        )
+        self._close_timer.start(100)
+
+        def give_up_waiting():
+            self._force_close = True
+            self.close()
+
+        QTimer.singleShot(STOP_WAIT_MS, self, give_up_waiting)

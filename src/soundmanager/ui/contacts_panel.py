@@ -138,7 +138,7 @@ class ContactsPanel(PhonePanel):
             if token == self._refresh_token:
                 self._populate(*result)
 
-        self.run(work, done)
+        self.run(work, done, label=None)
 
     def _populate(self, contacts, sounds, labels) -> None:
         self.contacts, self.sounds, self.labels = contacts, sounds, labels

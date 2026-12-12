@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from .main_window import FolderPanel, MainWindow
 
 OUTPUT_FORMATS = (".m4a", ".mp3", ".ogg")
+# The preview plays at most this much of the selection (a few MB of WAV, however long it is).
+PREVIEW_MAX_S = 180.0
 TIP = (
     "Drag on the waveform to select, drag the edges to adjust, Shift+drag to slide the "
     "selection. Space plays the preview. Ringtones usually work best at 20–40 s (they "
@@ -104,6 +106,10 @@ def _seconds_box(maximum: float, step: float = 0.1, decimals: int = 2) -> QDoubl
 class EditorDialog(QDialog):
     def __init__(self, main: MainWindow, source: Path, library_dir: Path, parent=None):
         super().__init__(parent)
+        # Freed when closed (a library session can open many editors). Results that arrive
+        # after that are ignored, see `_closed`.
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._closed = False
         self.main = main
         self.source = source
         self.library_dir = library_dir
@@ -112,6 +118,8 @@ class EditorDialog(QDialog):
         self.history = History(EditState())
         self._loading = True
         self._preview_dir = Path(tempfile.mkdtemp(prefix="asm-preview-"))
+        self._preview_file = self._preview_dir / "preview.wav"  # one file, reused
+        self._rendering = False
         self._preview_offset = 0.0
         self._player = None
         self._audio_out = None
@@ -239,6 +247,8 @@ class EditorDialog(QDialog):
         src = self.source
 
         def done(result):
+            if self._closed:
+                return
             peaks, duration = result
             self.duration = duration
             self.wave.set_peaks(peaks, duration)
@@ -254,10 +264,22 @@ class EditorDialog(QDialog):
             self._set_enabled(True)
 
         def failed(exc):
+            if self._closed:
+                return
             self.main.show_error(exc)
             self.reject()
 
-        self.main.media_runner.submit(lambda: audio.waveform_peaks(src), done, failed)
+        runner = self.main.media_runner
+        if waiting := runner.waiting_text():  # e.g. behind a download
+            self.wave.set_placeholder(waiting)
+        runner.submit(
+            lambda: audio.waveform_peaks(src),
+            done,
+            failed,
+            on_start=lambda: (
+                None if self._closed else self.wave.set_placeholder("Loading waveform…")
+            ),
+        )
 
     # ------------------------------------------------------------------ state <-> widgets
 
@@ -342,22 +364,41 @@ class EditorDialog(QDialog):
             self.preview()
 
     def preview(self) -> None:
-        """Render the edit (with fades/volume) to a temp file and play it."""
-        if self._loading:
+        """Render the edit (with fades/volume) to a temp file and play it.
+
+        Only the first PREVIEW_MAX_S seconds of the selection are rendered, always into the
+        same file, so a long selection can't fill the disk."""
+        if self._loading or self._rendering:
             return
-        state, src = self._read(), self.source
-        out = self._preview_dir / f"preview-{len(self.history.states)}.wav"
+        state, src, out = self._read(), self.source, self._preview_file
+        self.stop()  # release the preview file so it can be rewritten
+        self._rendering = True
         self.preview_button.setEnabled(False)
+        runner = self.main.media_runner
+        waiting = self._say_if_waiting(runner)
+
+        def finish() -> bool:
+            self._rendering = False
+            if self._closed:  # closed while rendering: don't leave the file behind
+                shutil.rmtree(self._preview_dir, ignore_errors=True)
+                return False
+            self.preview_button.setEnabled(True)
+            return True
 
         def done(path: Path):
-            self.preview_button.setEnabled(True)
-            self._play(path, offset=state.start)
+            if finish():
+                self._play(path, offset=state.start)
 
         def failed(exc):
-            self.preview_button.setEnabled(True)
-            self.main.show_error(exc)
+            if finish():
+                self.main.show_error(exc)
 
-        self.main.media_runner.submit(lambda: audio.export(src, out, state.spec()), done, failed)
+        runner.submit(
+            lambda: audio.export(src, out, state.spec(), max_length=PREVIEW_MAX_S),
+            done,
+            failed,
+            on_start=waiting,
+        )
 
     def _play(self, path: Path, offset: float) -> None:
         from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -422,17 +463,34 @@ class EditorDialog(QDialog):
 
         def done(path: Path):
             self.saved_path = path
+            if self._closed:
+                # Closed while saving: the copy is in the library, but don't change anything
+                # on the phone after the window was closed.
+                self.main.status(f"Saved {path.name} to the library.")
+                self.main.library_panel.refresh(select=path)
+                return
             self.accept()
             if after is not None:
                 after(path)
 
         def failed(exc):
-            self._set_enabled(True)
+            if not self._closed:
+                self._set_enabled(True)
             self.main.show_error(exc)
 
-        self.main.media_runner.submit(work, done, failed)
+        runner = self.main.media_runner
+        runner.submit(work, done, failed, label="the save", on_start=self._say_if_waiting(runner))
+
+    def _say_if_waiting(self, runner) -> Callable[[], None] | None:
+        """If *runner* is busy, show what a new task waits for; returns what clears it."""
+        waiting = runner.waiting_text()
+        if not waiting:
+            return None
+        self.main.status(waiting, 0)
+        return self.main.statusBar().clearMessage
 
     def done(self, result: int) -> None:  # called by accept()/reject()
+        self._closed = True
         self.stop()
         shutil.rmtree(self._preview_dir, ignore_errors=True)
         super().done(result)

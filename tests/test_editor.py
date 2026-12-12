@@ -135,3 +135,59 @@ def test_editor_rejects_invalid_region(window, tone, tmp_path):
     dlg.end_box.setValue(1.0)  # end before start: corrected to a tiny valid region
     assert dlg.end_box.value() - dlg.start_box.value() >= 0.099
     dlg.reject()
+
+
+def test_closed_editors_are_freed_and_ignore_late_results(window, tone, monkeypatch):
+    import sys
+
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    errors = []
+    monkeypatch.setattr(sys, "excepthook", lambda *exc: errors.append(exc))
+    monkeypatch.setattr(window, "show_error", lambda exc: errors.append(exc))
+    panel = window.library_panel
+    for _ in range(3):
+        dlg = EditorDialog(window, tone, tone.parent, panel)
+        assert wait_until(lambda d=dlg: not d._loading, 10000)
+        dlg.reject()
+    for _ in range(3):  # closed before the waveform arrives: the result comes in afterwards
+        EditorDialog(window, tone, tone.parent, panel).reject()
+    assert wait_until(lambda: not window.media_runner.busy, 10000)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QCoreApplication.processEvents()
+    assert panel.findChildren(EditorDialog) == []
+    assert errors == []
+
+
+def test_preview_is_capped_and_reuses_one_file(window, tone, monkeypatch):
+    from soundmanager.ui import editor_dialog
+
+    monkeypatch.setattr(editor_dialog, "PREVIEW_MAX_S", 1.0)
+    dlg = EditorDialog(window, tone, tone.parent)
+    assert wait_until(lambda: not dlg._loading, 10000)
+    played = []
+    monkeypatch.setattr(dlg, "_play", lambda path, offset: played.append(path))
+    preview_dir = dlg._preview_dir
+    for n, start in enumerate((0.0, 0.5), 1):
+        dlg.start_box.setValue(start)
+        dlg.preview()
+        assert wait_until(lambda n=n: len(played) == n, 10000)
+    assert [p.name for p in preview_dir.iterdir()] == ["preview.wav"]
+    preview = played[-1]
+    assert audio.probe_duration(preview) == pytest.approx(1.0, abs=0.05)  # not the 3.5 s chosen
+    assert preview.stat().st_size < 48000 * 2 * 2 * 1.1 + 4096  # 1 s of 48 kHz stereo at most
+    dlg.reject()
+    assert not preview_dir.exists()  # cleaned up on close
+
+
+def test_editor_says_what_it_is_waiting_for(window, tone):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    window.media_runner.submit(lambda: (started.set(), release.wait(10)), label="the download")
+    assert started.wait(5)
+    dlg = EditorDialog(window, tone, tone.parent)
+    assert dlg.wave.placeholder == "Waiting for the download to finish…"
+    release.set()
+    assert wait_until(lambda: not dlg._loading, 10000)
+    dlg.reject()
