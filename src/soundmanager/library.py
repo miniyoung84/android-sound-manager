@@ -287,8 +287,9 @@ def list_library(
     return sorted(items, key=lambda i: (i.folder.casefold(), i.name.casefold()))
 
 
-def import_file(src: Path, library: Path, folder: str = "") -> Path:
+def import_file(src: Path, library: Path, folder: str = "", name: str | None = None) -> Path:
     """Bring *src* into the library (into *folder*, "" = top level) and return the new file.
+    It is named after *name* (default: *src*'s own name), with the extension it ends up with.
 
     Phone-ready audio is copied as-is. Anything else (videos, FLAC, WAV, Opus...) has its audio
     extracted, untouched if the codec allows, else converted to AAC. The original is never
@@ -302,7 +303,7 @@ def import_file(src: Path, library: Path, folder: str = "") -> Path:
     if src.is_relative_to(library) and src.suffix.lower() in AUDIO_EXTENSIONS:
         return src  # already in the library
 
-    stem = safe_local_name(src.stem) or "sound"
+    stem = safe_local_name(Path(name).stem if name else src.stem) or "sound"
     if src.suffix.lower() in PHONE_READY and audio.audio_codec(src) is not None:
         dest = unique_path(target / f"{stem}{src.suffix.lower()}")
         _atomic_copy(src, dest)

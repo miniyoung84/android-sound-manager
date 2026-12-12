@@ -196,7 +196,7 @@ def test_upload_rejects_non_audio_and_confirms_overwrite(window, monkeypatch, tm
     clash.write_bytes(b"x")
 
     panel.upload_paths([str(doc), str(clash)])
-    QCoreApplication.processEvents()
+    assert wait_until(lambda: len(prompts) == 2 and not window.runner.busy)
     assert prompts == ["Not audio", "Replace files?"]
     assert pushed == []  # user declined the overwrite
 
@@ -1092,16 +1092,16 @@ def test_library_imports_folders_and_zips_into_the_folder_shown(window, tmp_path
 
     imported, shown = [], []
 
-    def fake_import(src, directory, folder=""):
-        imported.append((folder, src.name, src.read_bytes()))  # read now: temp files go away
-        return Path(directory) / folder / src.name
+    def fake_import(src, directory, folder="", name=None):
+        imported.append((folder, name or src.name, src.read_bytes()))  # temp files go away
+        return Path(directory) / folder / (name or src.name)
 
     monkeypatch.setattr(library, "import_file", fake_import)
     monkeypatch.setattr(lp, "message", lambda _p, title, text, **k: shown.append(text))
 
     zelda = tmp_path / "Zelda"
     (zelda / "Items").mkdir(parents=True)
-    (zelda / "Items" / "rupee.ogg").write_bytes(b"r")
+    (zelda / "Items" / "rup\u202eee.ogg").write_bytes(b"r")  # imported under its cleaned name
     (zelda / "readme.txt").write_bytes(b"x")
     pack = tmp_path / "Pack.zip"
     with zipfile.ZipFile(pack, "w") as zf:

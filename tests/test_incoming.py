@@ -43,19 +43,26 @@ def where(found):
     ("raw", "clean"),
     [
         ("Zelda", "Zelda"),
-        ("tone‮gpj.mp3", "tonegpj.mp3"),  # text-direction trick removed
-        ("a​b", "ab"),  # invisible character removed
+        ("tone\u202egpj.mp3", "tonegpj.mp3"),  # text-direction trick removed
+        ("a\u200bb", "ab"),  # invisible character removed
         ("line\nbreak", "linebreak"),
         ("what?.mp3", "what_.mp3"),  # not allowed on Windows
         ("con", "_con"),  # reserved on Windows
         ("..", ""),
         (" . ", ""),
-        ("‮", ""),
-        ("👨‍👩‍👧", "👨‍👩‍👧"),  # joiners inside emoji are kept
+        ("\u202e", ""),
+        ("👨\u200d👩\u200d👧", "👨\u200d👩\u200d👧"),  # joiners inside emoji are kept
+        ("COM¹", "_COM¹"),  # also reserved on Windows
+        ("conout$", "_conout$"),
     ],
 )
 def test_clean_name(raw, clean):
     assert incoming.clean_name(raw) == clean
+
+
+@pytest.mark.parametrize("raw", ["  .mp3", ".mp3", "\u202e.mp3", "..mp3"])
+def test_file_names_with_nothing_before_the_extension_are_unusable(raw):
+    assert incoming.clean_name(raw, keep_suffix=True) == ""
 
 
 def test_long_names_keep_their_extension():
@@ -163,6 +170,63 @@ def test_zip_with_loose_files_is_named_after_the_zip(tmp_path):
     assert where(incoming.find([z], AUDIO)) == [("Pack", "a.mp3"), ("Pack/Sub", "b.mp3")]
 
 
+def test_zip_top_folder_ignores_case_and_other_files(tmp_path):
+    z = make_zip(
+        tmp_path / "Mix.zip",
+        {"Pack/a.mp3": b"1", "pack/Sub/b.mp3": b"2", "readme.txt": b"x", "Other/": b""},
+    )
+    found = incoming.find([z], AUDIO)
+    assert where(found) == [("Pack", "a.mp3"), ("Pack/Sub", "b.mp3")]  # one spelling
+
+
+def test_zip_top_folder_with_an_unusable_name_falls_back_to_the_zip_name(tmp_path):
+    z = make_zip(tmp_path / "Mix.zip", {"\u200b/a.mp3": b"1"})
+    assert where(incoming.find([z], AUDIO)) == [("Mix", "a.mp3")]
+
+
+def test_very_long_or_deep_zip_paths_are_skipped_quickly(tmp_path):
+    deep = "ab/" * 5000 + "x.mp3"
+    z = make_zip(tmp_path / "Deep.zip", {deep: b"1", "ok/y.mp3": b"2"})
+    found = incoming.find([z], AUDIO)
+    assert where(found) == [("ok", "y.mp3")]
+    assert found.skipped == ["x.mp3: a path that's too long"]
+
+    levels = "/".join("abcdefghij"[i % 10] for i in range(40)) + "/z.mp3"  # short but deep
+    z = make_zip(tmp_path / "Deep2.zip", {levels: b"1"})
+    assert incoming.find([z], AUDIO).skipped == ["z.mp3: a path that's too long"]
+
+
+def test_dropped_link_to_a_folder_is_not_followed(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "a.mp3").write_bytes(b"x")
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account can't make links")
+    found = incoming.find([link], AUDIO)
+    assert found.sources == [] and found.skipped == ["link: a link (not followed)"]
+
+
+def test_stale_temp_folders_are_removed(tmp_path, monkeypatch):
+    import os
+    import time
+
+    monkeypatch.setattr(incoming.tempfile, "gettempdir", lambda: str(tmp_path))
+    old = tmp_path / f"{incoming.TEMP_PREFIX}old"
+    new = tmp_path / f"{incoming.TEMP_PREFIX}new"
+    other = tmp_path / "someone-elses"
+    for d in (old, new, other):
+        (d / "1").mkdir(parents=True)
+        (d / "1" / "a.mp3").write_bytes(b"x")
+    two_days_ago = time.time() - 2 * 24 * 3600
+    for d in (old, other):
+        os.utime(d, (two_days_ago, two_days_ago))
+    incoming.remove_stale_temp()
+    assert not old.exists() and new.exists() and other.exists()
+
+
 def test_unsafe_zip_entries_are_left_out(tmp_path):
     entries = {
         "../escape.mp3": b"1",
@@ -171,7 +235,7 @@ def test_unsafe_zip_entries_are_left_out(tmp_path):
         "Pack/.hidden.mp3": b"4",
         "__MACOSX/Pack/._a.mp3": b"5",
         "Pack/inner.zip": b"6",
-        "Pack/a‮gpj.mp3": b"7",
+        "Pack/a\u202egpj.mp3": b"7",
         "Pack/ok.mp3": b"8",
     }
     z = make_zip(tmp_path / "Bad.zip", entries)

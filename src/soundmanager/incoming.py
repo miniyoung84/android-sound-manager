@@ -24,6 +24,8 @@ import contextlib
 import os
 import shutil
 import stat
+import tempfile
+import time
 import unicodedata
 import zipfile
 import zlib
@@ -37,6 +39,8 @@ MAX_SOUNDS = 2000  # sounds brought in at once
 MAX_FILE_BYTES = 200 * 1024 * 1024  # one sound taken out of a zip
 MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024  # everything taken out of zips in one go
 MAX_ZIP_ENTRIES = 20000  # entries looked at in one zip
+MAX_ENTRY_NAME_CHARS = 1024  # longer zip entry names (paths) are skipped
+MAX_ENTRY_LEVELS = 32  # as are entries more folders deep than this
 MAX_WALK_DEPTH = 10  # folder levels looked into
 MAX_WALK_ENTRIES = 20000  # files and folders looked at in one picked folder
 FREE_SPACE_MARGIN = 500 * 1024 * 1024  # always leave this much free on the PC's disk
@@ -46,6 +50,7 @@ ZIP_EXTENSIONS = (".zip",)
 _JUNK_FOLDERS = frozenset(("__macosx",))
 _JOINERS = frozenset(("\u200c", "\u200d"))  # used inside emoji; harmless
 _CHUNK = 1024 * 1024
+TEMP_PREFIX = "asm-incoming-"
 
 
 class IncomingError(RuntimeError):
@@ -105,12 +110,15 @@ def clean_name(name: str, keep_suffix: bool = False) -> str:
     text = unicodedata.normalize("NFC", "".join(c for c in name if _visible(c)))
     if not text.strip(" ."):
         return ""
+    suffix = "." + text.rpartition(".")[2] if keep_suffix and "." in text else ""
     if len(text) > MAX_NAME_CHARS:
         suffix = Path(text).suffix if keep_suffix and len(Path(text).suffix) <= 10 else ""
         text = text[: MAX_NAME_CHARS - len(suffix)].rstrip(" .") + suffix
     text = safe_local_name(text)
     if not valid_phone_file_name(text) or safe_local_name(text) != text:
         return ""
+    if suffix and (len(text) <= len(suffix) or not text.lower().endswith(suffix.lower())):
+        return ""  # nothing left before the extension (" .mp3")
     return text
 
 
@@ -127,8 +135,14 @@ def join_folder(destination: str, folder: str) -> str:
 
 
 def _folder_from(parts: list[str]) -> str:
-    cleaned = [c for c in (clean_name(p) for p in parts) if c]
-    return "/".join(cleaned[:MAX_SUBFOLDER_DEPTH])
+    """The first MAX_SUBFOLDER_DEPTH usable (cleaned) levels of *parts*."""
+    cleaned: list[str] = []
+    for part in parts:
+        if len(cleaned) == MAX_SUBFOLDER_DEPTH:
+            break
+        if c := clean_name(part):
+            cleaned.append(c)
+    return "/".join(cleaned)
 
 
 def _hidden(name: str) -> bool:
@@ -163,7 +177,9 @@ def find(
             found.skip(p.name, f"not added: only {MAX_SOUNDS} sounds at a time")
             continue
         try:
-            if p.is_dir() and not _is_link(p):
+            if _is_link(p) and p.is_dir():
+                found.skip(p.name, "a link (not followed)")
+            elif p.is_dir():
                 _find_in_folder(p, extensions, video_extensions, found)
             elif p.suffix.lower() in ZIP_EXTENSIONS and p.is_file():
                 _find_in_zip(p, extensions, video_extensions, found)
@@ -261,6 +277,9 @@ def _find_in_zip(
         name = info.filename.replace("\\", "/")
         if info.is_dir() or "\x00" in name:
             continue
+        if len(name) > MAX_ENTRY_NAME_CHARS or name.count("/") > MAX_ENTRY_LEVELS:
+            found.skip(name.rpartition("/")[2][:100], "a path that's too long")
+            continue
         parts = [p for p in name.split("/") if p not in ("", ".")]
         if not parts:
             continue
@@ -284,21 +303,39 @@ def _find_in_zip(
         else:
             wanted.append((i, info.filename, parts[:-1], clean))
 
-    # One top folder holding everything is used as the folder; otherwise the zip's own name.
+    # One top folder holding every sound (whatever its case) is used as the folder, spelled as
+    # it is first seen; otherwise, or if its name is unusable, the zip's own name.
     tops = {folders[0].casefold() if folders else None for _, _, folders, _ in wanted}
-    if len(tops) == 1 and None not in tops:
-        prefix: list[str] = []
-    else:
-        prefix = [path.stem]
+    top = wanted[0][2][0] if len(tops) == 1 and None not in tops else None
+    use_top = top is not None and clean_name(top) != ""
     for index, entry_name, folders, clean in wanted:
         if found.full:
             found.skip(clean, f"not added: only {MAX_SOUNDS} sounds at a time")
             continue
-        folder = _folder_from(prefix + folders)
+        levels = [top, *folders[1:]] if use_top else [path.stem, *folders]
+        folder = _folder_from(levels)
         found.sources.append(Source(path, clean, folder, member=index, member_name=entry_name))
 
 
 # --------------------------------------------------------------------------- extracting
+
+
+def remove_stale_temp(max_age_s: float = 24 * 3600) -> None:
+    """Delete temp folders left by an import that was killed (older than *max_age_s*)."""
+    root = Path(tempfile.gettempdir())
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(root):
+            if not entry.name.startswith(TEMP_PREFIX) or not _plain_dir(entry):
+                continue
+            with contextlib.suppress(OSError):
+                if time.time() - entry.stat(follow_symlinks=False).st_mtime > max_age_s:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+
+
+def _plain_dir(entry: os.DirEntry) -> bool:
+    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+        return False
+    return not (hasattr(os.path, "isjunction") and os.path.isjunction(entry.path))
 
 
 class Extractor:

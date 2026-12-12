@@ -436,20 +436,20 @@ class LibraryPanel(QWidget):
         a folder of the same name, keeping what's inside it in its subfolders."""
         if not paths or self._busy:
             return
-        found = incoming.find(paths, library.AUDIO_EXTENSIONS + library.VIDEO_EXTENSIONS)
-        if found.skipped and not found.sources:
-            message(self, "Nothing to import", summarize(found.skipped))
-            return
-        if not found.sources:
-            return
         directory, target = self.directory, self.folder_filter.target()
+        found = incoming.Found()
         added: list[Path] = []
         failed_files: list[str] = []
 
         def work():
+            # Looking through big folders or zips takes a while: done here, not in the window.
+            scan = incoming.find(paths, library.AUDIO_EXTENSIONS + library.VIDEO_EXTENSIONS)
+            found.sources, found.skipped = scan.sources, scan.skipped
+            if not found.sources:
+                return
             with (
                 tempfile.TemporaryDirectory(
-                    prefix="asm-incoming-", ignore_cleanup_errors=True
+                    prefix=incoming.TEMP_PREFIX, ignore_cleanup_errors=True
                 ) as temp,
                 incoming.Extractor(Path(temp)) as extract,
             ):
@@ -462,7 +462,8 @@ class LibraryPanel(QWidget):
                         failed_files.append(f"{incoming.clean_display(source.shown)}: {exc}")
                         continue
                     try:
-                        added.append(library.import_file(local, directory, folder))
+                        name = None if source.loose else source.name  # the cleaned name
+                        added.append(library.import_file(local, directory, folder, name))
                     except audio.AudioError as exc:
                         failed_files.append(f"{incoming.clean_display(source.shown)}: {exc}")
                     finally:
@@ -470,7 +471,9 @@ class LibraryPanel(QWidget):
 
         def report():
             left_out = found.skipped + failed_files
-            if left_out:
+            if left_out and not added:
+                message(self, "Nothing imported", summarize(left_out))
+            elif left_out:
                 message(
                     self,
                     "Import",

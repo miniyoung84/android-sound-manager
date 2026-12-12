@@ -119,6 +119,10 @@ _WINDOWS_RESERVED = {
     "nul",
     *(f"com{i}" for i in range(1, 10)),
     *(f"lpt{i}" for i in range(1, 10)),
+    # Windows also reserves these, superscript digits included.
+    *(f"{d}{s}" for d in ("com", "lpt") for s in "\u00b9\u00b2\u00b3"),
+    "conin$",
+    "conout$",
 }
 
 

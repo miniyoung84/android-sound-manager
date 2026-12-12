@@ -458,11 +458,29 @@ class FolderPanel(PhonePanel):
         dev = self.main.device()
         if not dev or not paths or self._busy:
             return
-        found = incoming.find(paths, AUDIO_EXTENSIONS)
+        # Looking through big folders or zips takes a while: done in the background.
+        self.run(
+            lambda: incoming.find(paths, AUDIO_EXTENSIONS),
+            lambda found: self._upload_found(dev, found),
+            label=None,
+        )
+
+    def _upload_found(self, dev: adb.AdbDevice, found: incoming.Found) -> None:
+        now = self.main.device()
+        if now is None or now.phone_id != dev.phone_id:
+            return  # the phone changed while looking through the files: send nothing
         if found.skipped:
             _message(self, "Not audio", "Skipping these:\n\n" + summarize(found.skipped))
         if not found.sources:
             return
+        # What the phone has, by folder then name (both compared the way the phone does).
+        on_phone: dict[str, dict[str, str]] = {}
+        for f in self.all_files:
+            on_phone.setdefault(adb.name_key(f.directory), {})[adb.name_key(f.name)] = f.path
+
+        def existing(remote_dir: str) -> dict[str, str]:
+            return on_phone.get(adb.name_key(remote_dir), {})
+
         shown_folder = self.folder_filter.target()
         targets: list[tuple[incoming.Source, str, str]] = []  # (sound, phone folder, name)
         batch: dict[str, set[str]] = {}  # names this upload gives each phone folder
@@ -474,27 +492,25 @@ class FolderPanel(PhonePanel):
             used = batch.setdefault(adb.name_key(remote_dir), set())
             name = source.name
             if adb.name_key(name) in used:  # two of them would land on the same name
-                name = adb.unique_remote_name(name, used | self.names_in(remote_dir))
+                name = adb.unique_remote_name(name, used | set(existing(remote_dir)))
             used.add(adb.name_key(name))
             targets.append((source, remote_dir, name))
         clashes = [
             name if d == self.remote_dir else f"{d[len(self.remote_dir) + 1 :]}/{name}"
             for _s, d, name in targets
-            if adb.name_key(name) in self.names_in(d)  # compared the way the phone does
+            if adb.name_key(name) in existing(d)
         ]
         if clashes:
-            text = "These already exist on the phone and will be replaced:\n\n" + "\n".join(clashes)
+            text = "These already exist on the phone and will be replaced:\n\n" + summarize(clashes)
             if not _message(self, "Replace files?", text, ask=True):
                 return
 
         # The files about to be replaced. A replaced file is a new file to Android, so default
         # sounds and contacts using the old one are moved over to it afterwards.
         replacing = {
-            i: f.path
+            i: existing(d)[adb.name_key(name)]
             for i, (_s, d, name) in enumerate(targets)
-            for f in self.all_files
-            if adb.name_key(f.directory) == adb.name_key(d)
-            and adb.name_key(f.name) == adb.name_key(name)
+            if adb.name_key(name) in existing(d)
         }
         uploaded: list[str] = []
         left_out: list[str] = []  # couldn't be taken out of their zip
@@ -506,7 +522,7 @@ class FolderPanel(PhonePanel):
         def work():
             with (
                 tempfile.TemporaryDirectory(
-                    prefix="asm-incoming-", ignore_cleanup_errors=True
+                    prefix=incoming.TEMP_PREFIX, ignore_cleanup_errors=True
                 ) as temp,
                 incoming.Extractor(Path(temp)) as extract,
             ):
@@ -644,6 +660,8 @@ class MainWindow(QMainWindow):
         # Building the phone app takes minutes; it gets a thread of its own so the library and
         # the editor keep working meanwhile. (Installing it is a phone step, on `runner`.)
         self.app_runner = TaskRunner(self.show_error, self, name="app")
+        # Unzipped sounds left behind by an import that was killed (errors are ignored).
+        self.media_runner.submit(incoming.remove_stale_temp, on_error=lambda _exc: None, label=None)
         self._closing = False
         self._force_close = False
 
