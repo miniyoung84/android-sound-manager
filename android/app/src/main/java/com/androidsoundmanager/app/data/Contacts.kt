@@ -37,26 +37,43 @@ class ContactRepository(private val context: Context) {
         return contacts
     }
 
-    /** Set (or with null, clear) a contact's ringtone. Returns the previous value for undo. */
+    /**
+     * Set (or with null, clear) a contact's ringtone. Returns the value it had just before, read
+     * fresh from the contacts database, for undo.
+     */
     fun setRingtone(contact: Contact, sound: Sound?): String? {
-        val values = ContentValues().apply {
-            if (sound == null) putNull(Contacts.CUSTOM_RINGTONE)
-            else put(Contacts.CUSTOM_RINGTONE, sound.uri.toString())
-        }
-        val uri = ContentUris.withAppendedId(Contacts.CONTENT_URI, contact.id)
-        val updated = context.contentResolver.update(uri, values, null, null)
-        check(updated > 0) { "That contact no longer exists" }
-        return contact.ringtone
+        val previous = currentRingtone(contact.id)
+        write(contact.id, sound?.uri?.toString())
+        return previous
     }
 
     /** Undo: put back a previous ringtone value exactly as it was. */
-    fun restoreRingtone(contactId: Long, previous: String?) {
+    fun restoreRingtone(contactId: Long, previous: String?) = write(contactId, previous)
+
+    /** The contact's ringtone right now; fails if the contact is gone. */
+    private fun currentRingtone(contactId: Long): String? =
+        context.contentResolver.query(
+            ContentUris.withAppendedId(Contacts.CONTENT_URI, contactId),
+            arrayOf(Contacts.CUSTOM_RINGTONE),
+            null,
+            null,
+            null,
+        )?.use { c ->
+            check(c.moveToFirst()) { GONE }
+            c.getString(0)
+        } ?: error("Couldn't read the contacts.")
+
+    private fun write(contactId: Long, ringtone: String?) {
         val values = ContentValues().apply {
-            if (previous == null) putNull(Contacts.CUSTOM_RINGTONE)
-            else put(Contacts.CUSTOM_RINGTONE, previous)
+            if (ringtone == null) putNull(Contacts.CUSTOM_RINGTONE)
+            else put(Contacts.CUSTOM_RINGTONE, ringtone)
         }
-        context.contentResolver.update(
-            ContentUris.withAppendedId(Contacts.CONTENT_URI, contactId), values, null, null,
-        )
+        val uri = ContentUris.withAppendedId(Contacts.CONTENT_URI, contactId)
+        val updated = context.contentResolver.update(uri, values, null, null)
+        check(updated > 0) { GONE }
+    }
+
+    private companion object {
+        const val GONE = "That contact no longer exists."
     }
 }

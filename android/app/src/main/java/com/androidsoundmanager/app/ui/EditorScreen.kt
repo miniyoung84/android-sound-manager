@@ -1,7 +1,6 @@
 package com.androidsoundmanager.app.ui
 
 import android.content.Context
-import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -83,7 +82,9 @@ import com.androidsoundmanager.app.data.EditError
 import com.androidsoundmanager.app.data.MIN_SELECTION_MS
 import com.androidsoundmanager.app.data.SoundRepository
 import com.androidsoundmanager.app.data.SoundType
+import com.androidsoundmanager.app.data.clampRange
 import com.androidsoundmanager.app.data.envelope
+import com.androidsoundmanager.app.data.runCatchingCancellable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -151,7 +152,7 @@ fun SoundEditor(
     var confirmClose by remember { mutableStateOf(false) }
 
     LaunchedEffect(source) {
-        runCatching { AudioEngine.analyze(context, source.uri) { loadProgress = it } }
+        runCatchingCancellable { AudioEngine.analyze(context, source.uri) { loadProgress = it } }
             .onSuccess {
                 analysis = it
                 endMs = it.durationMs
@@ -180,7 +181,7 @@ fun SoundEditor(
         scope.launch {
             val name = title.trim().ifEmpty { source.title }
             val saveType = type
-            val result = runCatching {
+            val result = runCatchingCancellable {
                 withContext(Dispatchers.IO) {
                     val plain = repo.audioType(source.uri)
                     if (edit.isUntouched(an.durationMs) && plain != null) {
@@ -371,8 +372,8 @@ private fun EditorBody(
 ) {
     val duration = analysis.durationMs
     val setRange = { s: Long, e: Long ->
-        val start = s.coerceIn(0L, duration - MIN_SELECTION_MS)
-        onRange(start, e.coerceIn(start + MIN_SELECTION_MS, duration))
+        val (start, end) = clampRange(s, e, duration)
+        onRange(start, end)
     }
     val maxFade = minOf(MAX_FADE_MS, edit.lengthMs.toFloat())
 
@@ -617,34 +618,46 @@ class SelectionPlayer(private val context: Context) {
 
     fun play(scope: CoroutineScope, uri: Uri, edit: Edit, gain: Float) {
         stop()
-        val p = runCatching {
-            MediaPlayer().apply {
-                setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-                setDataSource(context, uri)
-                prepare()
-            }
-        }.getOrNull() ?: return
+        val p = newMediaPlayer(context, uri) ?: return
         player = p
         active = true
         val volumeAt = { ms: Long ->
             envelope(ms - edit.startMs, edit.lengthMs, edit.fadeInMs, edit.fadeOutMs, gain).coerceIn(0f, 1f)
         }
-        p.setVolume(volumeAt(edit.startMs), volumeAt(edit.startMs))
-        p.setOnSeekCompleteListener { it.start() }
-        p.seekTo(edit.startMs, MediaPlayer.SEEK_CLOSEST)
-        job = scope.launch {
-            var waited = 0
-            while (isActive && !p.isPlaying && waited++ < 100) delay(20) // wait for the seek
-            while (isActive && p.isPlaying) {
-                val pos = p.currentPosition.toLong()
-                if (pos >= edit.endMs) break
-                val v = volumeAt(pos)
-                p.setVolume(v, v)
-                positionMs = pos
-                delay(25)
-            }
-            release()
+        // Callbacks come on the main thread; ones from a player already replaced are ignored.
+        p.setOnErrorListener { mp, _, _ ->
+            failed(mp)
+            true
         }
+        p.setOnSeekCompleteListener { if (player === it) it.start() }
+        p.setOnPreparedListener {
+            if (player !== it) return@setOnPreparedListener
+            it.setVolume(volumeAt(edit.startMs), volumeAt(edit.startMs))
+            it.seekTo(edit.startMs, MediaPlayer.SEEK_CLOSEST)
+            job = scope.launch {
+                var waited = 0
+                while (isActive && !p.isPlaying && waited++ < 100) delay(20) // wait for the seek
+                while (isActive && p.isPlaying) {
+                    val pos = p.currentPosition.toLong()
+                    if (pos >= edit.endMs) break
+                    val v = volumeAt(pos)
+                    p.setVolume(v, v)
+                    positionMs = pos
+                    delay(25)
+                }
+                if (player === p) release()
+            }
+        }
+        try {
+            p.prepareAsync() // off the main thread; plays from onPrepared
+        } catch (_: IllegalStateException) {
+            stop()
+        }
+    }
+
+    /** This class's stop(), not MediaPlayer.stop(), so the player is released. */
+    private fun failed(mp: MediaPlayer) {
+        if (player === mp) stop()
     }
 
     fun stop() {

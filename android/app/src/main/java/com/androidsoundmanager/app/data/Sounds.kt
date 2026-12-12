@@ -61,6 +61,39 @@ fun subfolderOf(relativePath: String, typeFolder: String): String? {
     return sub
 }
 
+/** A MediaStore audio item: its ID and whether it's on the phone's built-in (system) volume. */
+data class MediaRef(val id: Long, val internal: Boolean)
+
+/**
+ * The MediaStore item a ringtone link points at, however it's written:
+ * "content://media/external/audio/media/123", with a "0@" user prefix, on "external_primary"
+ * (or another external volume, which share one set of IDs), with a query string, or as a
+ * "/file/123" link. Null for anything else (settings links, files, other apps' providers).
+ */
+fun mediaRefOf(uri: String?): MediaRef? {
+    if (uri == null) return null
+    val prefix = "content://"
+    if (!uri.startsWith(prefix, ignoreCase = true)) return null
+    val rest = uri.substring(prefix.length).substringBefore('#').substringBefore('?')
+    val authority = rest.substringBefore('/').substringAfterLast('@')
+    if (!authority.equals("media", ignoreCase = true)) return null
+    val path = rest.substringAfter('/', "").split('/').filter { it.isNotEmpty() }
+    val volume = path.firstOrNull()?.lowercase() ?: return null
+    val idText = when {
+        path.size == 4 && path[1] == "audio" && path[2] == "media" -> path[3]
+        path.size == 3 && path[1] == "file" -> path[2]
+        else -> return null
+    }
+    val id = idText.toLongOrNull()?.takeIf { it >= 0 } ?: return null
+    return MediaRef(id, internal = volume == "internal")
+}
+
+/** Which of [sounds] (all on external storage) a contact's or default ringtone link is. */
+fun soundForRingtone(uri: String?, sounds: List<Sound>): Sound? {
+    val ref = mediaRefOf(uri)?.takeIf { !it.internal } ?: return null
+    return sounds.firstOrNull { it.id == ref.id }
+}
+
 class SoundRepository(private val context: Context) {
 
     private val resolver get() = context.contentResolver
@@ -127,9 +160,7 @@ class SoundRepository(private val context: Context) {
             ?: return CurrentDefault("Silent", null)
         val title = runCatching { RingtoneManager.getRingtone(context, uri)?.getTitle(context) }
             .getOrNull() ?: "Unknown"
-        // Strip a "content://0@media/..." user prefix and query string to get the media ID.
-        val mediaId = uri.lastPathSegment?.toLongOrNull()
-            ?.takeIf { uri.toString().contains("/external/") }
+        val mediaId = mediaRefOf(uri.toString())?.takeIf { !it.internal }?.id
         return CurrentDefault(title, mediaId)
     }
 

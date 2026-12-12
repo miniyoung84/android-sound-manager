@@ -52,11 +52,23 @@ import com.androidsoundmanager.app.data.ContactRepository
 import com.androidsoundmanager.app.data.Sound
 import com.androidsoundmanager.app.data.SoundRepository
 import com.androidsoundmanager.app.data.SoundType
+import com.androidsoundmanager.app.data.soundForRingtone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private data class Undo(val contactId: Long, val previous: String?, val name: String)
+
+/** What's picked in a contact's ringtone list. */
+private sealed interface Choice {
+    /** The phone's default ringtone (no ringtone of their own). */
+    data object PhoneDefault : Choice
+
+    /** Their current ringtone, a sound not in the list (e.g. a system one): leave it alone. */
+    data object Keep : Choice
+
+    data class Pick(val sound: Sound) : Choice
+}
 
 @Composable
 fun ContactsScreen() {
@@ -91,7 +103,7 @@ fun ContactsScreen() {
             result.onSuccess { previous -> undo = Undo(contact.id, previous, contact.name) }
             message = result.fold(
                 onSuccess = { "Ringtone for ${contact.name}: ${sound?.title ?: "phone default"}." },
-                onFailure = { "Couldn't change the ringtone: ${it.message}" },
+                onFailure = { "Couldn't change the ringtone. ${it.message ?: ""}".trim() },
             )
             reload++
         }
@@ -99,10 +111,13 @@ fun ContactsScreen() {
     val undoLast: () -> Unit = {
         undo?.let { u ->
             scope.launch {
-                withContext(Dispatchers.IO) {
+                val result = withContext(Dispatchers.IO) {
                     runCatching { contactsRepo.restoreRingtone(u.contactId, u.previous) }
                 }
-                message = "Undid the ringtone change for ${u.name}."
+                message = result.fold(
+                    onSuccess = { "Undid the ringtone change for ${u.name}." },
+                    onFailure = { "Couldn't undo the change for ${u.name}. ${it.message ?: ""}".trim() },
+                )
                 undo = null
                 reload++
             }
@@ -110,7 +125,6 @@ fun ContactsScreen() {
     }
 
     val filtered = contacts.filter { query.isBlank() || it.name.contains(query.trim(), ignoreCase = true) }
-    val byUri = ringtones.associateBy { it.uri.toString() }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val twoPane = maxWidth >= TwoPaneWidth
@@ -142,14 +156,16 @@ fun ContactsScreen() {
                         onClick = { selected = c },
                         leading = { InitialAvatar(c.name) },
                         title = c.name,
-                        subtitle = c.ringtone?.let { "♪ " + (byUri[it]?.title ?: "Custom ringtone") },
+                        subtitle = c.ringtone?.let {
+                            "♪ " + (soundForRingtone(it, ringtones)?.title ?: "Custom ringtone")
+                        },
                         trailing = if (c.ringtone != null) ({ Pill("Custom") }) else null,
                     )
                 }
             }
         }
         val detail = @Composable { c: Contact, onBack: (() -> Unit)? ->
-            ContactDetail(c, ringtones, byUri, player, onBack, apply) {
+            ContactDetail(c, ringtones, player, onBack, apply) {
                 openConversationSettings(context) { message = it }
             }
         }
@@ -185,17 +201,28 @@ fun ContactsScreen() {
 private fun ContactDetail(
     contact: Contact,
     ringtones: List<Sound>,
-    byUri: Map<String, Sound>,
     player: PreviewPlayer,
     onBack: (() -> Unit)?,
     onApply: (Contact, Sound?) -> Unit,
     onMessageSound: () -> Unit,
 ) {
-    // null = phone's default ringtone
-    var choice by remember(contact.id) { mutableStateOf(contact.ringtone?.let { byUri[it] }) }
+    // Matched by media ID: the same sound can be written as several different links.
+    val current = soundForRingtone(contact.ringtone, ringtones)
+    val initial = when {
+        contact.ringtone == null -> Choice.PhoneDefault
+        current != null -> Choice.Pick(current)
+        else -> Choice.Keep
+    }
+    var choice by remember(contact.id, initial) { mutableStateOf(initial) }
     var confirm by remember { mutableStateOf(false) }
-    val currentLabel = contact.ringtone?.let { byUri[it]?.title ?: "Custom ringtone" }
+    val currentLabel = contact.ringtone?.let { current?.title ?: "Custom ringtone" }
         ?: "Phone default"
+    val chosenSound = (choice as? Choice.Pick)?.sound
+    val changed = when (val ch = choice) {
+        Choice.Keep -> false
+        Choice.PhoneDefault -> contact.ringtone != null
+        is Choice.Pick -> current?.id != ch.sound.id
+    }
 
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -250,14 +277,27 @@ private fun ContactDetail(
                 ),
             ) {
                 Column(Modifier.padding(vertical = 6.dp)) {
-                    ChoiceRow("Phone default", choice == null) { choice = null; player.stop() }
+                    if (initial == Choice.Keep) {
+                        ChoiceRow("Keep current ringtone (another sound)", choice == Choice.Keep) {
+                            choice = Choice.Keep
+                            player.stop()
+                        }
+                        HorizontalDivider(
+                            Modifier.padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                        )
+                    }
+                    ChoiceRow("Phone default", choice == Choice.PhoneDefault) {
+                        choice = Choice.PhoneDefault
+                        player.stop()
+                    }
                     ringtones.forEach { s ->
                         HorizontalDivider(
                             Modifier.padding(horizontal = 16.dp),
                             color = MaterialTheme.colorScheme.outlineVariant,
                         )
-                        ChoiceRow(s.title, choice?.id == s.id) {
-                            choice = s
+                        ChoiceRow(s.title, chosenSound?.id == s.id) {
+                            choice = Choice.Pick(s)
                             player.toggle(s.uri)
                         }
                     }
@@ -268,7 +308,7 @@ private fun ContactDetail(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { confirm = true },
-                    enabled = choice?.uri?.toString() != contact.ringtone,
+                    enabled = changed,
                 ) { Text("Apply…") }
                 OutlinedButton(onClick = { player.stop() }) { Text("Stop preview") }
             }
@@ -299,10 +339,15 @@ private fun ContactDetail(
             onDismissRequest = { confirm = false },
             title = { Text("Change ringtone?") },
             text = {
-                Text("${contact.name}: $currentLabel → ${choice?.title ?: "Phone default"}")
+                Text("${contact.name}: $currentLabel → ${chosenSound?.title ?: "Phone default"}")
             },
             confirmButton = {
-                TextButton(onClick = { confirm = false; onApply(contact, choice) }) { Text("Change") }
+                TextButton(
+                    onClick = {
+                        confirm = false
+                        if (changed) onApply(contact, chosenSound)
+                    },
+                ) { Text("Change") }
             },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
         )

@@ -11,7 +11,10 @@ Kotlin + Jetpack Compose app that manages sounds on the phone itself.
 - **Set as default:** button, then a confirmation. The first time, Android asks you to allow
   "Modify system settings" (the app explains why first).
 - **Contacts tab:** search contacts, pick a ringtone for one (preview while choosing), confirm,
-  and undo. A "Message sound" button opens Settings > Conversations.
+  and undo. A contact whose ringtone isn't one of the listed sounds keeps it ("Keep current
+  ringtone") until you pick another. A "Message sound" button opens Settings > Conversations.
+- **Permissions:** if you've told Android not to ask again, the "Allow access" button becomes
+  "Open settings", and the app picks up the change when you come back.
 - **Fold layout:** on the inner screen (600 dp and wider) a side navigation rail plus list and
   details side by side; on the cover screen a bottom navigation bar and one pane at a time.
 - **Look:** The Bakery palette (golden crust, cream, cocoa, strawberry) in light and dark mode,
