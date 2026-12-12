@@ -82,14 +82,29 @@ private val destinations = listOf(
 /** Tabs 0-2 show these folders, in this order. */
 private val soundTabs = listOf(SoundType.RINGTONE, SoundType.NOTIFICATION, SoundType.ALARM)
 
+/** No import going on (or its end was already told). */
+private const val IMPORT_NONE = 0
+
+/** Looking through picked or dropped files, or asking where they go. */
+private const val IMPORT_LOOKING = 1
+
+/** Adding sounds (the user pressed Add). */
+private const val IMPORT_ADDING = 2
+
 /**
  * The whole app. [shared] is what another app shared with us: one file opens in the editor on
  * top of everything (no permission needed to edit it), several files or a zip open the
- * add-several-sounds dialog. [onShareClosed] is told whether anything was saved (or attempted).
+ * add-several-sounds dialog. [onShareTaken] is told once Add is pressed for a shared import, so
+ * the share is never offered again (which would add the sounds twice). [onShareClosed] is told
+ * whether anything was saved (or attempted).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun App(shared: Incoming? = null, onShareClosed: (saved: Boolean) -> Unit = {}) {
+fun App(
+    shared: Incoming? = null,
+    onShareTaken: () -> Unit = {},
+    onShareClosed: (saved: Boolean) -> Unit = {},
+) {
     val context = LocalContext.current
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var shareSource by remember { mutableStateOf<EditorSource?>(null) }
@@ -97,6 +112,10 @@ fun App(shared: Incoming? = null, onShareClosed: (saved: Boolean) -> Unit = {}) 
     var openFolder by remember { mutableStateOf<String?>(null) } // open a folder that got sounds
     var importRequest by remember { mutableStateOf<ImportRequest?>(null) }
     var importFromShare by remember { mutableStateOf(false) }
+    // An import stops when the activity is recreated (dark mode, language, ...) and can't be
+    // picked up again, so what it was doing is kept to say so afterwards. A shared import that
+    // is still being looked at isn't counted: the share itself is offered again.
+    var importPhase by rememberSaveable { mutableIntStateOf(IMPORT_NONE) }
     var message by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(shared) {
@@ -174,6 +193,7 @@ fun App(shared: Incoming? = null, onShareClosed: (saved: Boolean) -> Unit = {}) 
                                 onImport = { request ->
                                     importFromShare = false
                                     importRequest = request
+                                    importPhase = IMPORT_LOOKING
                                 },
                             )
                         }
@@ -209,8 +229,13 @@ fun App(shared: Incoming? = null, onShareClosed: (saved: Boolean) -> Unit = {}) 
         BulkImportFlow(
             request = request,
             initialType = soundTabs.getOrElse(tab) { SoundType.RINGTONE },
+            onAdding = {
+                importPhase = IMPORT_ADDING
+                if (importFromShare) onShareTaken()
+            },
         ) { done ->
             importRequest = null
+            importPhase = IMPORT_NONE
             if (done != null) {
                 tab = soundTabs.indexOf(done.type)
                 if (done.added > 0) openFolder = done.folder
@@ -222,6 +247,23 @@ fun App(shared: Incoming? = null, onShareClosed: (saved: Boolean) -> Unit = {}) 
                 onShareClosed(done != null)
             }
         }
+    }
+    // Back after the activity was recreated mid-import: the import itself is gone.
+    if (request == null && importPhase != IMPORT_NONE) {
+        val dismiss = { importPhase = IMPORT_NONE }
+        AlertDialog(
+            onDismissRequest = dismiss,
+            confirmButton = { TextButton(onClick = dismiss) { Text("OK") } },
+            text = {
+                Text(
+                    if (importPhase == IMPORT_ADDING) {
+                        "Adding sounds was interrupted. Sounds already added were kept."
+                    } else {
+                        "Adding sounds was interrupted before anything was added. Choose them again to add them."
+                    },
+                )
+            },
+        )
     }
     message?.let {
         AlertDialog(

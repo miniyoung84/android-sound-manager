@@ -32,6 +32,24 @@ class IncomingTest {
     }
 
     @Test
+    fun sharedLinksComeFromTheClipData() {
+        // EXTRA_STREAM only counts where ClipData (which carries the read grant) lists it too.
+        assertEquals(listOf("a"), sharedLinks(false, listOf("a"), listOf("a")))
+        assertEquals(emptyList<String>(), sharedLinks(false, listOf("a"), listOf("b")))
+        assertEquals(listOf("a"), sharedLinks(false, listOf("a"), listOf("b", "a")))
+        assertEquals(listOf("b"), sharedLinks(false, emptyList(), listOf("b")))
+        assertEquals(emptyList<String>(), sharedLinks(false, emptyList(), listOf("a", "b")))
+        assertEquals(emptyList<String>(), sharedLinks<String>(false, emptyList(), emptyList()))
+        assertEquals(listOf("a", "c"), sharedLinks(true, listOf("a", "b", "c"), listOf("c", "a")))
+        assertEquals(listOf("a", "b"), sharedLinks(true, emptyList(), listOf("a", "b")))
+        assertEquals(emptyList<String>(), sharedLinks(true, listOf("a"), emptyList()))
+        // No ClipData at all: EXTRA_STREAM is all there is.
+        assertEquals(listOf("a"), sharedLinks(false, listOf("a"), null))
+        assertEquals(listOf("a", "b"), sharedLinks(true, listOf("a", "b"), null))
+        assertEquals(emptyList<String>(), sharedLinks(false, emptyList<String>(), null))
+    }
+
+    @Test
     fun copiesSmallFilesExactly() {
         val data = ByteArray(200_000) { it.toByte() }
         val out = ByteArrayOutputStream()

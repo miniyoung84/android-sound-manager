@@ -9,6 +9,10 @@ package com.androidsoundmanager.app.data
  * storage. Cleaned names only end up in MediaStore's DISPLAY_NAME and RELATIVE_PATH.
  */
 
+import java.io.InputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+
 /** At most this many sounds are added in one go. */
 const val MAX_IMPORT_SOUNDS = 2000
 
@@ -24,11 +28,23 @@ const val MAX_WALK_DEPTH = 10
 /** ...and for at most this many files and folders. */
 const val MAX_WALK_ENTRIES = 20_000
 
+/**
+ * A file whose path inside the import (folders and name) is longer than this, in characters,
+ * is skipped without looking at its folders...
+ */
+const val MAX_ENTRY_PATH_CHARS = 1024
+
+/** ...and so is one more than this many levels deep. Only the top folder and 3 more are used. */
+const val MAX_ENTRY_LEVELS = 32
+
 /** Longest folder or file name kept, in characters... */
 const val MAX_NAME_LENGTH = 200
 
 /** ...and in bytes, so it (plus an extension) fits the phone's 255-byte file name limit. */
 const val MAX_NAME_BYTES = 240
+
+/** Skipped files' names are kept at most this long (they are only shown, cleaned and cut). */
+private const val MAX_SKIPPED_NAME_CHARS = 2 * MAX_NAME_LENGTH
 
 /** Sound files that are added as they are. */
 val AUDIO_EXTENSIONS = setOf("mp3", "ogg", "oga", "opus", "m4a", "aac", "wav", "flac", "amr", "mid", "midi")
@@ -67,6 +83,7 @@ object SkipReason {
     const val TOO_MANY = "over the limit of $MAX_IMPORT_SOUNDS sounds at a time"
     const val TOTAL = "over the limit of 4 GB at a time"
     const val TOO_DEEP = "folder more than $MAX_WALK_DEPTH levels deep (not opened)"
+    const val PATH_TOO_LONG = "a path that's too long"
     const val NOT_PLAYABLE = "not a playable sound"
     const val CHANGED = "the zip changed while it was being read"
     const val UNREADABLE = "couldn't be read"
@@ -146,6 +163,21 @@ fun mimeForExtension(extension: String, lookup: (String) -> String?): String {
 /** A zip entry's name as folder and file names. Both "/" and "\" separate folders. */
 fun splitZipPath(name: String): List<String> = name.split('/', '\\').filter { it.isNotEmpty() }
 
+/**
+ * Whether a zip entry's raw name is too long ([MAX_ENTRY_PATH_CHARS]) or too deep
+ * ([MAX_ENTRY_LEVELS]) to look at. The length is checked first, so a huge name is never split.
+ */
+fun isZipPathTooLong(name: String): Boolean =
+    name.length > MAX_ENTRY_PATH_CHARS || splitZipPath(name).size > MAX_ENTRY_LEVELS
+
+/** The same limits for a path already split into folder and file names. */
+fun isPathTooLong(path: List<String>): Boolean =
+    path.size > MAX_ENTRY_LEVELS || path.sumOf { it.length.toLong() + 1 } - 1 > MAX_ENTRY_PATH_CHARS
+
+/** The file name at the end of a raw zip entry name, to say which file was skipped. */
+private fun lastName(rawName: String): String =
+    rawName.trimEnd('/', '\\').let { it.substring(maxOf(it.lastIndexOf('/'), it.lastIndexOf('\\')) + 1) }
+
 /** A sound to add: where it comes from ([ref]), the folders it sits in, and its title. */
 data class PlannedSound<T>(
     val ref: T,
@@ -178,8 +210,10 @@ data class ImportPlan<T>(
  * - [ImportOrigin.FOLDER]: the picked folder becomes a subfolder named [sourceName], keeping its
  *   inner structure.
  * - [ImportOrigin.ZIP]: like a folder named after the zip ([sourceName] without ".zip"), except
- *   when everything in it sits inside one top folder: that folder is used instead (so
- *   "Pack.zip" holding "Pack/..." doesn't become "Pack/Pack/...").
+ *   when every sound in it sits inside one top folder (compared ignoring case): that folder is
+ *   used instead (so "Pack.zip" holding "Pack/..." doesn't become "Pack/Pack/..."). Only the
+ *   sounds that will be added count, not folders, skipped or hidden files. The desktop app
+ *   decides the same way.
  *
  * [extensionForMime] gives an extension for a MIME type (for files whose name has none).
  */
@@ -188,17 +222,45 @@ class ImportPlanner<T>(
     private val sourceName: String = "",
     private val extensionForMime: (String) -> String? = { null },
 ) {
-    private class Candidate<T>(val ref: T, val folders: List<String>, val title: String, val ext: String, val name: String)
+    /**
+     * A sound to add. Only what can be used is kept: [top] is its cleaned top folder ("" for
+     * none), [folders] at most [MAX_SUBFOLDER_DEPTH] cleaned, usable folder names below it.
+     */
+    private class Candidate<T>(
+        val ref: T,
+        val top: String,
+        val folders: List<String>,
+        val title: String,
+        val ext: String,
+        val name: String,
+    )
 
     private val candidates = mutableListOf<Candidate<T>>()
     private val skipped = mutableListOf<Skipped>()
+    private val overflow = mutableListOf<Skipped>()
     private val notes = mutableListOf<String>()
     private var hidden = 0
-    private val tops = mutableSetOf<String>()
-    private var loose = false
+
+    /** The first sound's raw top folder (null: it had none)... */
+    private var firstTop: String? = null
+
+    /** ...and whether every sound so far sits in that same top folder, ignoring case. */
+    private var oneTop = true
 
     /** Sounds found so far (before the per-import limit). */
-    val found: Int get() = candidates.size
+    val found: Int get() = candidates.size + overflow.size
+
+    /**
+     * A zip entry, by its raw name. Names longer than [MAX_ENTRY_PATH_CHARS] or deeper than
+     * [MAX_ENTRY_LEVELS] are skipped before being split into folders.
+     */
+    fun addZipEntry(rawName: String, isDirectory: Boolean, ref: T, tooBig: Boolean = false) {
+        if (isZipPathTooLong(rawName)) {
+            if (!isDirectory) skip(lastName(rawName), SkipReason.PATH_TOO_LONG)
+            return
+        }
+        add(splitZipPath(rawName), isDirectory, ref = ref, tooBig = tooBig)
+    }
 
     /**
      * One file or folder. [path] is its raw folder names inside the import plus its own name.
@@ -206,11 +268,14 @@ class ImportPlanner<T>(
      */
     fun add(path: List<String>, isDirectory: Boolean, mime: String? = null, ref: T, tooBig: Boolean = false) {
         if (path.isEmpty()) return
+        if (isPathTooLong(path)) {
+            if (!isDirectory) skip(path.last(), SkipReason.PATH_TOO_LONG)
+            return
+        }
         if (path.any(::isHiddenOrSystem)) {
             hidden++
             return
         }
-        if (path.size > 1 || isDirectory) tops += path[0] else loose = true
         if (isDirectory) return
 
         val name = path.last()
@@ -244,11 +309,39 @@ class ImportPlanner<T>(
             skip(name, SkipReason.TOO_BIG)
             return
         }
-        candidates += Candidate(ref, path.dropLast(1), title, ext, name)
+        val top = if (path.size > 1) path[0] else null
+        if (found == 0) {
+            firstTop = top
+        } else if (top == null || !top.equals(firstTop, ignoreCase = true)) {
+            oneTop = false
+        }
+        if (candidates.size >= MAX_IMPORT_SOUNDS) {
+            overflow += Skipped(name.take(MAX_SKIPPED_NAME_CHARS), SkipReason.TOO_MANY)
+            return
+        }
+        candidates += Candidate(
+            ref,
+            top = top?.let(::cleanName).orEmpty(),
+            folders = if (path.size > 2) usableFolders(path.subList(1, path.size - 1)) else emptyList(),
+            title = title,
+            ext = ext,
+            name = name,
+        )
+    }
+
+    /** The first [MAX_SUBFOLDER_DEPTH] folder names that are still usable once cleaned. */
+    private fun usableFolders(levels: List<String>): List<String> {
+        val out = ArrayList<String>(MAX_SUBFOLDER_DEPTH)
+        for (level in levels) {
+            if (out.size >= MAX_SUBFOLDER_DEPTH) break
+            val clean = cleanName(level)
+            if (clean.isNotEmpty()) out += clean
+        }
+        return out
     }
 
     fun skip(name: String, reason: String) {
-        skipped += Skipped(name, reason)
+        skipped += Skipped(name.take(MAX_SKIPPED_NAME_CHARS), reason)
     }
 
     /** A hidden folder that wasn't looked into. */
@@ -266,7 +359,8 @@ class ImportPlanner<T>(
             ImportOrigin.FILES -> ""
             ImportOrigin.FOLDER -> cleanName(sourceName)
             ImportOrigin.ZIP -> {
-                val single = tops.singleOrNull()?.takeIf { !loose }?.let(::cleanName).orEmpty()
+                // One top folder (the first spelling seen), unless it has no usable name.
+                val single = firstTop?.takeIf { oneTop }?.let(::cleanName).orEmpty()
                 if (single.isNotEmpty()) {
                     dropFirst = true
                     single
@@ -276,15 +370,9 @@ class ImportPlanner<T>(
                 }
             }
         }
-        val sounds = mutableListOf<PlannedSound<T>>()
-        val overflow = mutableListOf<Skipped>()
-        for (c in candidates) {
-            if (sounds.size >= MAX_IMPORT_SOUNDS) {
-                overflow += Skipped(c.name, SkipReason.TOO_MANY)
-                continue
-            }
-            val inner = (if (dropFirst) c.folders.drop(1) else c.folders).map(::cleanName).filter { it.isNotEmpty() }
-            sounds += PlannedSound(c.ref, inner, c.title, c.ext, c.name)
+        val sounds = candidates.map { c ->
+            val inner = if (dropFirst || c.top.isEmpty()) c.folders else (listOf(c.top) + c.folders).take(MAX_SUBFOLDER_DEPTH)
+            PlannedSound(c.ref, inner, c.title, c.ext, c.name)
         }
         return ImportPlan(sounds, skipped + overflow, hidden, notes.toList(), root)
     }
@@ -430,6 +518,78 @@ fun shareKind(action: String?, mime: String?, schemes: List<String?>): ShareKind
 /** The parts of a link from another app that must look right before it is opened at all. */
 fun acceptsIncomingUri(scheme: String?, authority: String?, userInfo: String?): Boolean =
     scheme == "content" && !authority.isNullOrEmpty() && '@' !in authority && userInfo == null
+
+/**
+ * The links a Share intent offers. Android grants read access only to the links in the intent's
+ * ClipData ([clip], null when there is none), so when there is one, only links listed in it are
+ * taken: the [streams] (EXTRA_STREAM) that also appear in it, or the ClipData's own links when
+ * EXTRA_STREAM is empty. Without ClipData, EXTRA_STREAM is used. A single share ([multiple]
+ * false) must come to exactly one link; otherwise the result is empty (nothing is taken).
+ */
+fun <T> sharedLinks(multiple: Boolean, streams: List<T>, clip: List<T>?): List<T> {
+    val links = when {
+        clip == null -> streams
+        streams.isEmpty() -> clip
+        else -> {
+            val granted = clip.toHashSet()
+            streams.filter { it in granted }
+        }
+    }
+    return if (multiple || links.size == 1) links else emptyList()
+}
+
+/** Reading a zip took out more than its byte limit. */
+class ZipTooBig : Exception("The zip holds too much data.")
+
+/**
+ * Reads a zip entry by entry, counting every byte taken out (real, uncompressed bytes) against
+ * [maxBytes] ([ZipTooBig] once over) and checking [shouldStop] ([CopyStopped]) every 64 KB.
+ * [ZipInputStream.getNextEntry] on its own would read the rest of the current entry with no
+ * limit and no way to stop; [next] reads it here first, measured.
+ */
+class ZipReader(
+    private val zip: ZipInputStream,
+    private val maxBytes: Long = MAX_IMPORT_TOTAL_BYTES,
+    private val shouldStop: () -> Boolean,
+) {
+    /** Bytes taken out of the zip so far. */
+    var bytesRead = 0L
+        private set
+
+    private val buffer = ByteArray(64 * 1024)
+
+    private fun count(n: Int) {
+        bytesRead += n
+        if (bytesRead > maxBytes) throw ZipTooBig()
+    }
+
+    /** The current entry's data. What is read from it counts toward the limit. */
+    val entryData: InputStream = object : InputStream() {
+        override fun read(): Int = zip.read().also { if (it >= 0) count(1) }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int =
+            zip.read(b, off, len).also { if (it > 0) count(it) }
+    }
+
+    /** Reads the rest of the current entry (nothing before the first); how many bytes that was. */
+    fun skipRest(): Long {
+        var total = 0L
+        while (true) {
+            if (shouldStop()) throw CopyStopped()
+            val n = zip.read(buffer)
+            if (n < 0) return total
+            total += n
+            count(n)
+        }
+    }
+
+    /** The next entry, after reading the rest of the current one; null at the end of the zip. */
+    fun next(): ZipEntry? {
+        if (bytesRead > maxBytes) throw ZipTooBig()
+        skipRest()
+        return zip.nextEntry
+    }
+}
 
 /** Whether something being dragged over the list might be droppable (checked again on drop). */
 fun acceptsDropMime(mime: String): Boolean {

@@ -4,13 +4,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 class BulkImportTest {
     /** Plans [paths] ("a/b/c.mp3"; a trailing "/" marks a folder) the way a zip would be read. */
     private fun zip(name: String, vararg paths: String): ImportPlan<String> {
         val planner = ImportPlanner<String>(ImportOrigin.ZIP, name)
-        for (p in paths) planner.add(splitZipPath(p), isDirectory = p.endsWith("/"), ref = p)
+        for (p in paths) planner.addZipEntry(p, isDirectory = p.endsWith("/"), ref = p)
         return planner.build()
     }
 
@@ -183,10 +189,107 @@ class BulkImportTest {
     }
 
     @Test
-    fun aZipWithTwoTopFoldersOrLooseFilesUsesItsOwnName() {
+    fun aZipWithTwoTopFoldersOrLooseSoundsUsesItsOwnName() {
         assertEquals("Mix", zip("Mix.zip", "A/a.mp3", "B/b.mp3").root)
-        assertEquals("Mix", zip("Mix.zip", "A/a.mp3", "readme.txt").root)
         assertEquals("Mix", zip("Mix.zip", "a.mp3").root)
+        assertEquals("Mix", zip("Mix.zip", "A/a.mp3", "b.mp3").root)
+        assertEquals("Mix", zip("Mix.zip", "b.mp3", "A/a.mp3").root)
+        assertEquals(listOf("Mix|b.mp3", "Mix/A|a.mp3"), zip("Mix.zip", "b.mp3", "A/a.mp3").targets())
+        assertEquals("Mix", zip("Mix.zip").root)
+    }
+
+    @Test
+    fun onlyTheSoundsDecideTheTopFolder() {
+        // Like the desktop app: files that won't be added, folders and hidden files don't count.
+        assertEquals("A", zip("Mix.zip", "A/a.mp3", "readme.txt").root)
+        assertEquals("A", zip("Mix.zip", "B/", "A/a.mp3", "B/cover.jpg", ".hidden.mp3", "C/inner.zip").root)
+        assertEquals("A", zip("Mix.zip", "A/a.mp3", "B/movie.mp4", "‮.mp3").root)
+    }
+
+    @Test
+    fun theTopFolderIsComparedIgnoringCase() {
+        val plan = zip("Mix.zip", "Pack/a.mp3", "pack/b.mp3", "PACK/Sub/c.mp3")
+        assertEquals("Pack", plan.root) // the first spelling seen
+        assertEquals(listOf("Pack|a.mp3", "Pack|b.mp3", "Pack/Sub|c.mp3"), plan.targets())
+    }
+
+    @Test
+    fun aTopFolderWithNoUsableNameFallsBackToTheZipName() {
+        val plan = zip("Mix.zip", "‮/a.mp3", "‮/Sub/b.mp3")
+        assertEquals("Mix", plan.root)
+        assertEquals(listOf("Mix|a.mp3", "Mix/Sub|b.mp3"), plan.targets())
+        assertEquals("Mix", zip("Mix.zip", " . /a.mp3").root)
+    }
+
+    @Test
+    fun soundsWithNoNameLeftAreSkipped() {
+        val plan = zip("Mix.zip", "  .mp3", "A/ . .ogg", "A/‎.wav", "A/ok.mp3")
+        assertEquals(listOf("A|ok.mp3"), plan.targets())
+        assertEquals(3, plan.skipped.size)
+        assertTrue(plan.skipped.all { it.reason == SkipReason.NO_NAME })
+        val files = ImportPlanner<String>(ImportOrigin.FILES, extensionForMime = { "mp3" })
+        files.add(listOf("  .mp3"), false, ref = "1")
+        files.add(listOf("   "), false, mime = "audio/mpeg", ref = "2")
+        val filesPlan = files.build()
+        assertTrue(filesPlan.sounds.isEmpty())
+        assertEquals(listOf(SkipReason.NO_NAME, SkipReason.NO_NAME), filesPlan.skipped.map { it.reason })
+    }
+
+    // --- Very long and very deep paths ---
+
+    @Test
+    fun overlyDeepOrLongZipPathsAreSkipped() {
+        val deep = "ab/".repeat(MAX_ENTRY_LEVELS) + "x.mp3" // 33 levels, short
+        val long = "A/" + "n".repeat(MAX_ENTRY_PATH_CHARS) + ".mp3"
+        val plan = zip("Mix.zip", deep, long, "ab/".repeat(MAX_ENTRY_LEVELS - 1) + "ok.mp3", "ab/".repeat(40))
+        assertEquals(1, plan.sounds.size)
+        assertEquals("ok", plan.sounds.single().title)
+        assertEquals(
+            listOf("x.mp3" to SkipReason.PATH_TOO_LONG, "n".repeat(400) to SkipReason.PATH_TOO_LONG),
+            plan.skipped.map { it.name to it.reason },
+        )
+        assertTrue(isZipPathTooLong("a".repeat(MAX_ENTRY_PATH_CHARS + 1)))
+        assertFalse(isZipPathTooLong("a".repeat(MAX_ENTRY_PATH_CHARS)))
+        assertFalse(isZipPathTooLong("a/".repeat(MAX_ENTRY_LEVELS)))
+        assertTrue(isZipPathTooLong("a/".repeat(MAX_ENTRY_LEVELS) + "b"))
+    }
+
+    @Test
+    fun hugeZipNamesKeepNothingBig() {
+        // Names as long as a zip allows (64 KB, ~21,000 levels): skipped without being split,
+        // and only a short name is kept for each.
+        val huge = "ab/".repeat(21_000) + "x.mp3"
+        val planner = ImportPlanner<Int>(ImportOrigin.ZIP, "Big.zip")
+        repeat(500) { planner.addZipEntry(huge, isDirectory = false, ref = it) }
+        planner.addZipEntry("n".repeat(65_000), isDirectory = false, ref = -1)
+        val plan = planner.build()
+        assertTrue(plan.sounds.isEmpty())
+        assertEquals(501, plan.skipped.size)
+        assertTrue(plan.skipped.all { it.reason == SkipReason.PATH_TOO_LONG && it.name.length <= 2 * MAX_NAME_LENGTH })
+        assertEquals("Big", plan.root)
+    }
+
+    @Test
+    fun onlyTheUsableFolderLevelsAreKept() {
+        val plan = zip("Mix.zip", "Top/‮/ /B/C/D/E/F/a.mp3", "Other/b.mp3")
+        assertEquals("Mix", plan.root)
+        assertEquals(listOf("Top", "B", "C"), plan.sounds[0].folders)
+        val single = zip("Mix.zip", "Top/‮/B/C/D/E/a.mp3")
+        assertEquals("Top", single.root)
+        assertEquals(listOf("B", "C", "D"), single.sounds[0].folders)
+    }
+
+    @Test
+    fun folderPathsThatAreTooLongAreSkipped() {
+        val planner = ImportPlanner<String>(ImportOrigin.FOLDER, "Pick")
+        planner.add(List(MAX_ENTRY_LEVELS) { "d" } + "a.mp3", false, ref = "deep")
+        planner.add(listOf("d".repeat(MAX_ENTRY_PATH_CHARS), "b.mp3"), false, ref = "long")
+        planner.add(listOf("d", "c.mp3"), false, ref = "ok")
+        val plan = planner.build()
+        assertEquals(listOf("Pick/d|c.mp3"), plan.targets())
+        assertEquals(listOf(SkipReason.PATH_TOO_LONG, SkipReason.PATH_TOO_LONG), plan.skipped.map { it.reason })
+        assertTrue(isPathTooLong(listOf("d".repeat(MAX_ENTRY_PATH_CHARS), "x")))
+        assertFalse(isPathTooLong(listOf("d".repeat(MAX_ENTRY_PATH_CHARS - 2), "x")))
     }
 
     @Test
@@ -221,10 +324,20 @@ class BulkImportTest {
     fun atMost2000SoundsPerImport() {
         val planner = ImportPlanner<Int>(ImportOrigin.FILES)
         repeat(MAX_IMPORT_SOUNDS + 5) { planner.add(listOf("s$it.mp3"), false, ref = it) }
+        assertEquals(MAX_IMPORT_SOUNDS + 5, planner.found)
         val plan = planner.build()
         assertEquals(MAX_IMPORT_SOUNDS, plan.sounds.size)
         assertEquals(5, plan.skipped.size)
         assertTrue(plan.skipped.all { it.reason == SkipReason.TOO_MANY })
+        assertEquals("s${MAX_IMPORT_SOUNDS}.mp3", plan.skipped.first().name)
+    }
+
+    @Test
+    fun soundsOverTheLimitStillDecideTheTopFolder() {
+        val planner = ImportPlanner<Int>(ImportOrigin.ZIP, "Mix.zip")
+        repeat(MAX_IMPORT_SOUNDS) { planner.addZipEntry("A/s$it.mp3", false, ref = it) }
+        planner.addZipEntry("B/extra.mp3", false, ref = -1)
+        assertEquals("Mix", planner.build().root) // as on the desktop
     }
 
     @Test
@@ -275,6 +388,92 @@ class BulkImportTest {
         assertEquals(SkipReason.TOO_BIG, budget.reasonFor(300))
         budget.record(200)
         assertTrue(budget.nextLimit() <= 0)
+    }
+
+    /** A zip in memory: each entry's name and its data. */
+    private fun zipBytes(vararg entries: Pair<String, ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            for ((name, data) in entries) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(data)
+                zip.closeEntry()
+            }
+        }
+        return out.toByteArray()
+    }
+
+    @Test
+    fun zipReaderMeasuresEveryEntry() {
+        val bytes = zipBytes("a.mp3" to ByteArray(100_000), "b.txt" to ByteArray(10), "c.mp3" to ByteArray(0))
+        val reader = ZipReader(ZipInputStream(ByteArrayInputStream(bytes)), shouldStop = { false })
+        val sizes = mutableListOf<Pair<String, Long>>()
+        while (true) {
+            val entry = reader.next() ?: break
+            sizes += entry.name to reader.skipRest()
+        }
+        assertEquals(listOf("a.mp3" to 100_000L, "b.txt" to 10L, "c.mp3" to 0L), sizes)
+        assertEquals(100_010L, reader.bytesRead)
+    }
+
+    @Test
+    fun zipReaderCountsSkippedEntriesAgainstTheLimit() {
+        // Unwanted entries are read through by next(), counted, never without a limit.
+        val bytes = zipBytes("big.bin" to ByteArray(300_000), "a.mp3" to ByteArray(10))
+        val reader = ZipReader(ZipInputStream(ByteArrayInputStream(bytes)), maxBytes = 200_000, shouldStop = { false })
+        assertEquals("big.bin", reader.next()?.name)
+        try {
+            reader.next()
+            fail("expected the byte limit")
+        } catch (_: ZipTooBig) {
+        }
+        try {
+            reader.next()
+            fail("stays over the limit")
+        } catch (_: ZipTooBig) {
+        }
+    }
+
+    @Test
+    fun zipReaderCountsWhatIsCopied() {
+        val bytes = zipBytes("a.mp3" to ByteArray(150_000), "b.mp3" to ByteArray(100_000))
+        val reader = ZipReader(ZipInputStream(ByteArrayInputStream(bytes)), maxBytes = 200_000, shouldStop = { false })
+        reader.next()
+        assertEquals(150_000L, copyAtMost(reader.entryData, ByteArrayOutputStream()))
+        reader.next()
+        try {
+            copyAtMost(reader.entryData, ByteArrayOutputStream())
+            fail("expected the byte limit")
+        } catch (_: ZipTooBig) {
+        }
+    }
+
+    @Test
+    fun zipReaderFinishesACutShortEntryMeasured() {
+        val bytes = zipBytes("a.mp3" to ByteArray(300_000), "b.mp3" to ByteArray(5))
+        val reader = ZipReader(ZipInputStream(ByteArrayInputStream(bytes)), shouldStop = { false })
+        reader.next()
+        try {
+            copyAtMost(reader.entryData, ByteArrayOutputStream(), limit = 100_000)
+            fail("expected the file limit")
+        } catch (_: FileTooBig) {
+        }
+        assertEquals("b.mp3", reader.next()?.name)
+        assertEquals(300_000L, reader.bytesRead)
+    }
+
+    @Test
+    fun zipReaderStopsWhenAsked() {
+        val bytes = zipBytes("big.bin" to ByteArray(1_000_000), "a.mp3" to ByteArray(10))
+        var checks = 0
+        val reader = ZipReader(ZipInputStream(ByteArrayInputStream(bytes)), shouldStop = { ++checks > 3 })
+        reader.next()
+        try {
+            reader.next()
+            fail("expected to stop")
+        } catch (_: CopyStopped) {
+            assertTrue(reader.bytesRead < 1_000_000)
+        }
     }
 
     @Test
