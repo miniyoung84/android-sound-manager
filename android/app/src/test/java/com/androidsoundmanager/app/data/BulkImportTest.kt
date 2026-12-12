@@ -203,7 +203,7 @@ class BulkImportTest {
         // Like the desktop app: files that won't be added, folders and hidden files don't count.
         assertEquals("A", zip("Mix.zip", "A/a.mp3", "readme.txt").root)
         assertEquals("A", zip("Mix.zip", "B/", "A/a.mp3", "B/cover.jpg", ".hidden.mp3", "C/inner.zip").root)
-        assertEquals("A", zip("Mix.zip", "A/a.mp3", "B/movie.mp4", "‮.mp3").root)
+        assertEquals("A", zip("Mix.zip", "A/a.mp3", "B/movie.mp4", "\u202e.mp3").root)
     }
 
     @Test
@@ -215,7 +215,7 @@ class BulkImportTest {
 
     @Test
     fun aTopFolderWithNoUsableNameFallsBackToTheZipName() {
-        val plan = zip("Mix.zip", "‮/a.mp3", "‮/Sub/b.mp3")
+        val plan = zip("Mix.zip", "\u202e/a.mp3", "\u202e/Sub/b.mp3")
         assertEquals("Mix", plan.root)
         assertEquals(listOf("Mix|a.mp3", "Mix/Sub|b.mp3"), plan.targets())
         assertEquals("Mix", zip("Mix.zip", " . /a.mp3").root)
@@ -223,7 +223,7 @@ class BulkImportTest {
 
     @Test
     fun soundsWithNoNameLeftAreSkipped() {
-        val plan = zip("Mix.zip", "  .mp3", "A/ . .ogg", "A/‎.wav", "A/ok.mp3")
+        val plan = zip("Mix.zip", "  .mp3", "A/ . .ogg", "A/\u200e.wav", "A/ok.mp3")
         assertEquals(listOf("A|ok.mp3"), plan.targets())
         assertEquals(3, plan.skipped.size)
         assertTrue(plan.skipped.all { it.reason == SkipReason.NO_NAME })
@@ -271,10 +271,10 @@ class BulkImportTest {
 
     @Test
     fun onlyTheUsableFolderLevelsAreKept() {
-        val plan = zip("Mix.zip", "Top/‮/ /B/C/D/E/F/a.mp3", "Other/b.mp3")
+        val plan = zip("Mix.zip", "Top/\u202e/ /B/C/D/E/F/a.mp3", "Other/b.mp3")
         assertEquals("Mix", plan.root)
         assertEquals(listOf("Top", "B", "C"), plan.sounds[0].folders)
-        val single = zip("Mix.zip", "Top/‮/B/C/D/E/a.mp3")
+        val single = zip("Mix.zip", "Top/\u202e/B/C/D/E/a.mp3")
         assertEquals("Top", single.root)
         assertEquals(listOf("B", "C", "D"), single.sounds[0].folders)
     }
