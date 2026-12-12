@@ -199,7 +199,12 @@ class SoundRepository(private val context: Context) {
      *
      * The file stays "pending" (invisible to every other app and to the sound pickers) until it
      * is completely written, and is removed if anything fails, so an interrupted save never
-     * leaves a broken sound behind. Android picks a free name if one is taken.
+     * leaves a broken sound behind. Android picks a free name if one is taken, so nothing is
+     * ever overwritten.
+     *
+     * [subfolder] ("" = top level, or e.g. "Games/Zelda") must pass [isValidSubfolder].
+     * [verify] runs on the written but still pending file, before it becomes visible; if it
+     * throws, the file is removed like any other failure.
      */
     @RequiresApi(Build.VERSION_CODES.Q)
     fun save(
@@ -207,13 +212,17 @@ class SoundRepository(private val context: Context) {
         title: String,
         mimeType: String,
         extension: String,
+        subfolder: String = "",
+        verify: ((Uri) -> Unit)? = null,
         write: (OutputStream) -> Unit,
     ): Long {
+        require(isValidSubfolder(subfolder)) { "Not a usable folder name." }
+        val relativePath = if (subfolder.isEmpty()) "${type.folder}/" else "${type.folder}/$subfolder/"
         val values = ContentValues().apply {
             put(MediaStore.Audio.Media.DISPLAY_NAME, "${safeFileName(title)}.$extension")
             put(MediaStore.Audio.Media.TITLE, title.trim().ifEmpty { "Sound" })
             put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
-            put(MediaStore.Audio.Media.RELATIVE_PATH, "${type.folder}/")
+            put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
             put(MediaStore.Audio.Media.IS_PENDING, 1)
             put(
                 when (type) {
@@ -230,6 +239,7 @@ class SoundRepository(private val context: Context) {
         try {
             resolver.openOutputStream(uri, "w")?.use(write)
                 ?: throw IOException("Couldn't write the new file.")
+            verify?.invoke(uri)
             val done = ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }
             resolver.update(uri, done, null, null)
         } catch (t: Throwable) {
@@ -246,13 +256,16 @@ class SoundRepository(private val context: Context) {
 
     /** The file name of a picked document, without its extension (for a default title). */
     fun displayTitle(uri: Uri): String {
-        val name = runCatching {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            }
-        }.getOrNull() ?: return "New sound"
+        val name = displayName(uri) ?: return "New sound"
         return name.substringBeforeLast('.', name).ifBlank { "New sound" }
     }
+
+    /** The file name another app gives for [uri] (untrusted: clean it before using it). */
+    fun displayName(uri: Uri): String? = runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
 
     /** MIME type and file extension of [uri], when it's a plain audio file. */
     fun audioType(uri: Uri): Pair<String, String>? {

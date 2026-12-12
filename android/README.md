@@ -10,6 +10,22 @@ Kotlin + Jetpack Compose app that manages sounds on the phone itself.
   the current default is marked.
 - **Set as default:** button, then a confirmation. The first time, Android asks you to allow
   "Modify system settings" (the app explains why first).
+- **Add sound** button, with a menu:
+  - *One sound (open in editor)*: pick an audio or video file and edit a copy before saving.
+  - *Several sounds*, *A folder*, *A zip file*: saved straight into the sound folders. A dialog
+    first says how many sounds were found and which files are skipped (and why), and lets you
+    pick Ringtones / Notifications / Alarms and an optional folder (e.g. `Games/Zelda`). Then
+    "Adding 5 of 40…" with Cancel, and a summary at the end; the folder that got them opens.
+  - A picked folder becomes a subfolder with its name, keeping the folders inside. A zip does
+    the same with the zip's name, or with its one top folder if everything is inside one.
+    Loose files go straight into the chosen folder. At most 3 folder levels in all; deeper
+    ones are merged into the third.
+  - Only mp3, ogg/oga/opus, m4a, aac, wav, flac, amr and midi files are added. Hidden files,
+    `__MACOSX`, videos (use *One sound* to take their audio out) and zips inside zips are
+    skipped. At most 2000 sounds, 200 MB per file and 4 GB per import.
+- **Share** one audio or video file to the app to edit it, or several audio files or a zip to
+  add them all. In split screen you can also **drag** sound files or a zip from another app
+  onto the list.
 - **Contacts tab:** search contacts, pick a ringtone for one (preview while choosing), confirm,
   and undo. A contact whose ringtone isn't one of the listed sounds keeps it ("Keep current
   ringtone") until you pick another. A "Message sound" button opens Settings > Conversations.
@@ -25,7 +41,14 @@ Kotlin + Jetpack Compose app that manages sounds on the phone itself.
 - **No internet permission.** The app cannot send anything off the phone.
 - Contacts: only names and the ringtone field are read; phone numbers never are.
 - Backups and device-to-device transfer of app data are disabled.
-- Only the launcher activity is exported; nothing else is reachable by other apps.
+- Only the launcher activity (and its Share target) is exported; nothing else is reachable by
+  other apps. Shared and dropped files must be `content://` links the other app granted access
+  to; `file://` links and this app's own providers are refused.
+- Files added in bulk are untrusted: folder and file names from a folder or zip are cleaned
+  (control and text-direction characters, leading dots, `.`/`..`) and only used as MediaStore
+  names, never as paths. Sizes are counted from the real data. Each file stays hidden
+  ("pending") until it's fully written and checked to be playable; anything that fails or is
+  cancelled is removed. No lasting access is kept to picked folders.
 - Release signing keys are supplied locally and are gitignored, never committed.
 
 ## Building

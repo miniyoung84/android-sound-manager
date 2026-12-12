@@ -83,24 +83,35 @@ private val destinations = listOf(
 private val soundTabs = listOf(SoundType.RINGTONE, SoundType.NOTIFICATION, SoundType.ALARM)
 
 /**
- * The whole app. [shared] is a file another app shared with us: it opens in the editor on top
- * of everything (no permission needed to edit it), and [onShareClosed] is told whether it was
- * saved.
+ * The whole app. [shared] is what another app shared with us: one file opens in the editor on
+ * top of everything (no permission needed to edit it), several files or a zip open the
+ * add-several-sounds dialog. [onShareClosed] is told whether anything was saved (or attempted).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun App(shared: Uri? = null, onShareClosed: (saved: Boolean) -> Unit = {}) {
+fun App(shared: Incoming? = null, onShareClosed: (saved: Boolean) -> Unit = {}) {
     val context = LocalContext.current
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var shareSource by remember { mutableStateOf<EditorSource?>(null) }
     var savedId by remember { mutableStateOf<Long?>(null) } // select a just-saved sound
+    var openFolder by remember { mutableStateOf<String?>(null) } // open a folder that got sounds
+    var importRequest by remember { mutableStateOf<ImportRequest?>(null) }
+    var importFromShare by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(shared) {
-        shareSource = shared?.let { uri ->
-            // The name comes from the other app's provider: read it off the main thread.
-            val repo = SoundRepository(context.applicationContext)
-            EditorSource(uri, withContext(Dispatchers.IO) { repo.displayTitle(uri) }, isCopy = false)
+        when (shared) {
+            is Incoming.Edit -> {
+                // The name comes from the other app's provider: read it off the main thread.
+                val repo = SoundRepository(context.applicationContext)
+                val uri = shared.uri
+                shareSource = EditorSource(uri, withContext(Dispatchers.IO) { repo.displayTitle(uri) }, isCopy = false)
+            }
+            is Incoming.Import -> {
+                importRequest = ImportRequest(shared.source)
+                importFromShare = true
+            }
+            null -> shareSource = null
         }
     }
 
@@ -154,7 +165,17 @@ fun App(shared: Uri? = null, onShareClosed: (saved: Boolean) -> Unit = {}) {
                 Box(Modifier.weight(1f).fillMaxSize()) {
                     when (tab) {
                         in soundTabs.indices -> AudioGate {
-                            SoundsScreen(soundTabs[tab], selectOnLoad = savedId) { savedId = null }
+                            SoundsScreen(
+                                soundTabs[tab],
+                                selectOnLoad = savedId,
+                                onSelectedOnLoad = { savedId = null },
+                                openOnLoad = openFolder,
+                                onOpenedOnLoad = { openFolder = null },
+                                onImport = { request ->
+                                    importFromShare = false
+                                    importRequest = request
+                                },
+                            )
                         }
                         else -> PermissionGate(Manifest.permission.WRITE_CONTACTS, CONTACTS_REASON) {
                             AudioGate { ContactsScreen() }
@@ -182,6 +203,25 @@ fun App(shared: Uri? = null, onShareClosed: (saved: Boolean) -> Unit = {}) {
                 onShareClosed(true)
             },
         )
+    }
+    val request = importRequest
+    if (request != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        BulkImportFlow(
+            request = request,
+            initialType = soundTabs.getOrElse(tab) { SoundType.RINGTONE },
+        ) { done ->
+            importRequest = null
+            if (done != null) {
+                tab = soundTabs.indexOf(done.type)
+                if (done.added > 0) openFolder = done.folder
+                message = done.message
+            }
+            if (importFromShare) {
+                importFromShare = false
+                // Cancelled before adding: straight back to the app the files came from.
+                onShareClosed(done != null)
+            }
+        }
     }
     message?.let {
         AlertDialog(
@@ -265,7 +305,7 @@ fun PermissionGate(permission: String, reason: String, content: @Composable () -
     }
 }
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null

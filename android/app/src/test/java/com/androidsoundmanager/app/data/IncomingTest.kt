@@ -50,6 +50,22 @@ class IncomingTest {
             fail("expected the size limit")
         } catch (e: EditError) {
             assertTrue(e.message!!.contains("too big"))
+            assertEquals(1_000_000L, (e as FileTooBig).limit)
+        }
+    }
+
+    @Test
+    fun stopsWhenAskedMidCopy() {
+        val endless = object : InputStream() {
+            override fun read() = 0
+            override fun read(b: ByteArray, off: Int, len: Int) = len
+        }
+        var chunks = 0
+        try {
+            copyAtMost(endless, ByteArrayOutputStream(), limit = Long.MAX_VALUE) { ++chunks > 3 }
+            fail("expected to stop")
+        } catch (_: CopyStopped) {
+            assertEquals(4, chunks)
         }
     }
 }
