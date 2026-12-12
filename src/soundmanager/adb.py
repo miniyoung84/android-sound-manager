@@ -30,6 +30,11 @@ PARTIAL_SUFFIX = ".asm-part"
 
 STORAGE_ROOT = "/storage/emulated/0"
 
+# Sounds may be organized in subfolders (e.g. Notifications/SpongeBob/x.ogg), at most this many
+# levels deep. Android's sound pickers still find them: the media scanner marks any file under a
+# "Notifications" folder as a notification sound, and likewise for Ringtones and Alarms.
+MAX_SUBFOLDER_DEPTH = 3
+
 
 def to_storage_path(remote: str) -> str:
     """/sdcard/... -> /storage/emulated/0/... (the form MediaStore uses in _data)."""
@@ -64,12 +69,38 @@ def is_disconnect_error(exc: BaseException) -> bool:
     return isinstance(exc, AdbError) and any(m in text for m in _DISCONNECT_MARKERS)
 
 
+def valid_subfolder(subfolder: str) -> bool:
+    """A subfolder path inside a sound folder, like `SpongeBob` or `Games/Zelda` ("" = none).
+
+    At most MAX_SUBFOLDER_DEPTH levels, each a plain visible name (so no `..`, no hidden
+    folders, no control or invisible formatting characters)."""
+    if subfolder == "":
+        return True
+    parts = subfolder.split("/")
+    return len(parts) <= MAX_SUBFOLDER_DEPTH and all(valid_phone_file_name(p) for p in parts)
+
+
+def split_sound_path(remote: str) -> tuple[str, str, str] | None:
+    """(sound folder, subfolder, file name) for a file inside one of SOUND_FOLDERS, else None.
+
+    `/sdcard/Ringtones/a.mp3` -> ("/sdcard/Ringtones", "", "a.mp3");
+    `/sdcard/Ringtones/Games/a.mp3` -> ("/sdcard/Ringtones", "Games", "a.mp3").
+    Paths with `..`, `.`, doubled slashes, hidden or too-deep subfolders are rejected.
+    """
+    if "\x00" in remote or "\n" in remote or posixpath.normpath(remote) != remote:
+        return None
+    for root in SOUND_FOLDERS.values():
+        if remote.startswith(root + "/"):
+            subfolder, _, name = remote[len(root) + 1 :].rpartition("/")
+            if name and valid_subfolder(subfolder):
+                return root, subfolder, name
+    return None
+
+
 def is_in_sound_folder(remote: str) -> bool:
-    """True only for a file directly inside one of SOUND_FOLDERS (no `..` tricks, no subdirs)."""
-    if "\x00" in remote or "\n" in remote:
-        return False
-    normalized = posixpath.normpath(remote)
-    return normalized == remote and posixpath.dirname(normalized) in SOUND_FOLDERS.values()
+    """True only for a file inside one of SOUND_FOLDERS or a valid subfolder of one (no `..`
+    tricks, nothing hidden, at most MAX_SUBFOLDER_DEPTH folders deep)."""
+    return split_sound_path(remote) is not None
 
 
 # --------------------------------------------------------------------------- local file names
@@ -110,14 +141,20 @@ def valid_phone_file_name(name: str) -> bool:
     )
 
 
+def name_key(name: str) -> str:
+    """How the phone's storage compares names: ignoring case and Unicode spelling variants
+    (an accented letter typed as one character or as a letter plus an accent mark)."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def unique_remote_name(name: str, existing: set[str]) -> str:
-    """*name*, or `name (2).ext`, ... if a file with that name exists (compared ignoring case,
-    like the phone's storage). *existing* holds lower-case names."""
+    """*name*, or `name (2).ext`, ... if a file with that name exists (compared like the phone's
+    storage, see name_key). *existing* holds name_key() values."""
     stem, dot, ext = name.rpartition(".")
     if not dot:
         stem, ext = name, ""
     candidate, n = name, 2
-    while candidate.lower() in existing:
+    while name_key(candidate) in existing:
         candidate = f"{stem} ({n}){dot}{ext}"
         n += 1
     return candidate
@@ -173,6 +210,16 @@ class RemoteFile:
     @property
     def name(self) -> str:
         return PurePosixPath(self.path).name
+
+    @property
+    def directory(self) -> str:
+        return posixpath.dirname(self.path)
+
+    @property
+    def subfolder(self) -> str:
+        """The subfolder inside its sound folder ("" when directly in it)."""
+        parts = split_sound_path(self.path)
+        return parts[1] if parts else ""
 
 
 # --------------------------------------------------------------------------- adb plumbing
@@ -452,19 +499,34 @@ class AdbDevice:
         return ""
 
     def list_dir(self, remote_dir: str) -> list[RemoteFile]:
+        """Files in the sound folder *remote_dir* and its subfolders (up to
+        MAX_SUBFOLDER_DEPTH deep). Hidden files and anything in a hidden folder are skipped.
+        Sorted with the top-level files first, then each subfolder in name order."""
         d = shlex.quote(remote_dir)
         out = self.shell(
-            f"[ -d {d} ] && find {d} -maxdepth 1 -type f -exec stat -c '%s|%Y|%n' {{}} + ; true"
+            f"[ -d {d} ] && find {d} -maxdepth {MAX_SUBFOLDER_DEPTH + 1} -type f "
+            f"-exec stat -c '%s|%Y|%n' {{}} + ; true"
         )
-        return parse_stat_listing(out)
+        prefix = remote_dir.rstrip("/") + "/"
+        files = [
+            f
+            for f in parse_stat_listing(out)
+            if f.path.startswith(prefix) and is_in_sound_folder(f.path)
+        ]
+        return sorted(files, key=lambda f: (f.subfolder.lower(), f.name.lower()))
 
     def remote_size(self, remote: str) -> int | None:
         out = self.shell(f"stat -c %s {shlex.quote(remote)} 2>/dev/null; true").strip()
         return int(out) if out.isdigit() else None
 
-    def push(self, local: Path, remote_dir: str, name: str | None = None) -> str:
-        """Upload *local* into *remote_dir* (as *name*, default its own name), replacing any file
-        of the same name.
+    def push(
+        self, local: Path, remote_dir: str, name: str | None = None, replace: bool = True
+    ) -> str:
+        """Upload *local* into *remote_dir* (as *name*, default its own name). Returns the path.
+
+        With replace=True a file of the same name is replaced. With replace=False nothing is
+        ever replaced: if the name is taken (as the phone itself compares names, so whatever
+        its case or Unicode spelling) the upload is saved as `name (2).ext` and so on.
 
         The file is copied to a hidden temporary name, its size is checked, and only then is it
         renamed over the final name (a rename is atomic). If the phone disconnects midway, any
@@ -483,7 +545,7 @@ class AdbDevice:
             self._adb("push", str(local), temp, timeout=600)
             if self.remote_size(temp) != size:
                 raise AdbError(f"Upload of {name} was incomplete; nothing was changed.")
-            self.shell(f"mv -f {shlex.quote(temp)} {shlex.quote(remote)}")
+            remote = self._move_into_place(temp, remote, replace)
         except AdbError:
             with contextlib.suppress(AdbError):  # best effort: the phone may already be gone
                 self.shell(f"rm -f {shlex.quote(temp)}", timeout=10)
@@ -493,6 +555,31 @@ class AdbDevice:
         with contextlib.suppress(AdbError):
             self.rescan(remote)
         return remote
+
+    _TAKEN = "ASM-NAME-TAKEN"
+
+    def _move_into_place(self, temp: str, remote: str, replace: bool) -> str:
+        """Rename the uploaded *temp* file to *remote* (see push). The phone checks whether the
+        name is taken in the same command as the rename, so its own name matching decides.
+        A folder of that name is never replaced (`mv` would move the file into it)."""
+        directory, name = posixpath.split(remote)
+        stem, dot, ext = name.rpartition(".")
+        if not dot:
+            stem, ext = name, ""
+        candidate = name
+        for n in range(2, 102):
+            target = f"{directory}/{candidate}"
+            if not (valid_phone_file_name(candidate) and is_in_sound_folder(target)):
+                break
+            t, q = shlex.quote(temp), shlex.quote(target)
+            taken = f"[ -d {q} ]" if replace else f"[ -e {q} ] || [ -L {q} ]"
+            out = self.shell(f"if {taken}; then echo {self._TAKEN}; else mv -f {t} {q}; fi")
+            if self._TAKEN not in out:
+                return target
+            if replace:
+                raise AdbError(f"There's a folder called {candidate} there; nothing was changed.")
+            candidate = f"{stem} ({n}){dot}{ext}"
+        raise AdbError(f"Couldn't find a free name for {name} on the phone; nothing was changed.")
 
     def rescan(self, remote: str) -> None:
         """Ask Android's media scanner to re-read *remote* (updates its title in sound pickers)."""
@@ -517,14 +604,29 @@ class AdbDevice:
     def cleanup_partial_uploads(self) -> None:
         """Remove temp files left behind by uploads that a disconnect interrupted."""
         pattern = shlex.quote(".*" + PARTIAL_SUFFIX)
+        depth = MAX_SUBFOLDER_DEPTH + 1
         for folder in SOUND_FOLDERS.values():
             d = shlex.quote(folder)
-            self.shell(f"[ -d {d} ] && find {d} -maxdepth 1 -type f -name {pattern} -delete; true")
+            self.shell(
+                f"[ -d {d} ] && find {d} -maxdepth {depth} -type f -name {pattern} -delete; true"
+            )
 
     def delete(self, remote: str) -> None:
-        if not is_in_sound_folder(remote):
+        """Delete a sound. A subfolder left empty by this is removed too (never a sound folder
+        itself, and `rmdir` only ever removes empty folders)."""
+        parts = split_sound_path(remote)
+        if parts is None:
             raise AdbError(f"Refusing to delete outside the sound folders: {remote}")
         self.shell(f"rm -f {shlex.quote(remote)}")
+        root, subfolder, _name = parts
+        levels = subfolder.split("/") if subfolder else []
+        empty = [
+            f"rmdir {shlex.quote(root + '/' + '/'.join(levels[:i]))} 2>/dev/null"
+            for i in range(len(levels), 0, -1)  # deepest first
+        ]
+        if empty:
+            with contextlib.suppress(AdbError):  # tidying only; the sound is already gone
+                self.shell("; ".join(empty) + "; true", timeout=10)
 
     def install(self, apk: Path) -> None:
         """Install or update an app (`adb install -r`). Never grants permissions or downgrades."""

@@ -304,7 +304,9 @@ def test_send_and_set_uploads_then_sets_after_confirming(window, tmp_path, monke
     monkeypatch.setattr(
         adb.AdbDevice,
         "push",
-        lambda self, p, d, name=None: pushed.append((p.name, d, name)) or f"{d}/{name}",
+        lambda self, p, d, name=None, replace=True: (
+            pushed.append((p.name, d, name, replace)) or f"{d}/{name}"
+        ),
     )
 
     questions = []
@@ -317,7 +319,7 @@ def test_send_and_set_uploads_then_sets_after_confirming(window, tmp_path, monke
     monkeypatch.setattr(mw, "_message", lambda *a, **k: True)
     entries["As ringtone/SIM 2…"].trigger()
     assert wait_until(lambda: window.calls and not window.runner.busy)
-    assert pushed == [("tone.mp3", "/sdcard/Ringtones", "tone (2).mp3")]
+    assert pushed == [("tone.mp3", "/sdcard/Ringtones", "tone (2).mp3", False)]  # never replaces
     assert window.calls == [("ringtone_2", "/sdcard/Ringtones/tone (2).mp3")]
     assert wait_until(lambda: window.panels[0].undo_button.isEnabled())
 
@@ -637,3 +639,97 @@ def test_wifi_dialog_shows_errors(window, monkeypatch):
     assert wait_until(lambda: "local network" in dialog.status_label.text())
     assert dialog.connect_button.isEnabled()
     dialog.reject()
+
+
+# --------------------------------------------------------------------------- folders
+
+
+def test_library_folders_filter_move_and_send_into_the_same_folder(window, tmp_path, monkeypatch):
+    lib = tmp_path / "lib"
+    (lib / "Cartoons").mkdir(parents=True)
+    (lib / "top.mp3").write_bytes(b"x")
+    (lib / "Cartoons" / "chime.mp3").write_bytes(b"x")
+    panel = window.library_panel
+    panel.refresh()
+    assert wait_until(lambda: panel.table.rowCount() == 2 and not window.media_runner.busy)
+    assert [panel.table.item(r, 1).text() for r in range(2)] == ["", "Cartoons"]
+    combo = panel.folder_filter
+    assert [combo.itemText(i) for i in range(combo.count())] == [
+        "All folders",
+        "Top level",
+        "Cartoons",
+    ]
+    combo.setCurrentIndex(2)  # show just "Cartoons"
+    assert panel.table.rowCount() == 1 and panel.table.item(0, 0).text() == "chime.mp3"
+
+    # Sent to the phone, a sound goes into the folder of the same name there.
+    pushed = []
+    monkeypatch.setattr(adb.AdbDevice, "push", lambda self, p, d: pushed.append((p.name, d)))
+    panel.table.selectRow(0)
+    panel.send_to("Notifications")
+    assert wait_until(lambda: pushed and not window.runner.busy)
+    assert pushed == [("chime.mp3", "/sdcard/Notifications/Cartoons")]
+
+    # New folder (inside the one shown), then move the sound to the top level.
+    monkeypatch.setattr(
+        "soundmanager.ui.library_panel.QInputDialog.getText", lambda *a, **k: ("Old", True)
+    )
+    panel.new_folder()
+    assert wait_until(lambda: combo.currentData() == "Cartoons/Old" and not panel._busy)
+    assert (lib / "Cartoons" / "Old").is_dir()
+    combo.setCurrentIndex(combo.findData("Cartoons"))
+    panel.table.selectRow(0)
+    panel._build_move_menu()
+    assert [a.text() for a in panel.move_menu.actions()] == [
+        "Top level",
+        "Cartoons",
+        "Cartoons  ›  Old",
+    ]
+    panel.move_menu.actions()[0].trigger()
+    assert wait_until(lambda: (lib / "chime.mp3").exists() and not panel._busy)
+    assert not (lib / "Cartoons" / "chime.mp3").exists()
+
+
+def test_library_new_folder_refuses_bad_names(window, monkeypatch):
+    shown = []
+    monkeypatch.setattr(
+        "soundmanager.ui.library_panel.QInputDialog.getText", lambda *a, **k: ("../x", True)
+    )
+    monkeypatch.setattr(
+        "soundmanager.ui.library_panel.message", lambda _p, _t, text, **k: shown.append(text)
+    )
+    window.library_panel.new_folder()
+    assert shown and "can't be used" in shown[0]
+
+
+def test_phone_folder_tab_shows_subfolders_and_uploads_into_the_one_shown(
+    window, monkeypatch, tmp_path
+):
+    files = [
+        adb.RemoteFile("/sdcard/Ringtones/tone.mp3", 1000, 1_700_000_000),
+        adb.RemoteFile("/sdcard/Ringtones/Cartoons/theme.ogg", 2000, 1_700_000_000),
+    ]
+    monkeypatch.setattr(
+        adb.AdbDevice, "list_dir", lambda self, d: files if d.endswith("Ringtones") else []
+    )
+    panel = window.panels[0]
+    panel.refresh()
+    assert wait_until(lambda: panel.table.rowCount() == 2 and not window.runner.busy)
+    assert panel.table.item(1, 1).text() == "Cartoons"
+    panel.folder_filter.setCurrentIndex(panel.folder_filter.findData("Cartoons"))
+    assert panel.table.rowCount() == 1 and panel.table.item(0, 0).text() == "theme.ogg"
+
+    pushed, prompts = [], []
+    monkeypatch.setattr(adb.AdbDevice, "push", lambda self, p, d: pushed.append((p.name, d)))
+    monkeypatch.setattr(mw, "_message", lambda _p, title, *a, **k: prompts.append(title) or True)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "THEME.ogg").write_bytes(b"x")  # clashes with the file in "Cartoons" only
+    (outside / "tone.mp3").write_bytes(b"x")  # same name as a top-level file: no clash here
+    panel.upload_paths([str(outside / "THEME.ogg"), str(outside / "tone.mp3")])
+    assert wait_until(lambda: len(pushed) == 2 and not window.runner.busy)
+    assert prompts == ["Replace files?"]
+    assert pushed == [
+        ("THEME.ogg", "/sdcard/Ringtones/Cartoons"),
+        ("tone.mp3", "/sdcard/Ringtones/Cartoons"),
+    ]

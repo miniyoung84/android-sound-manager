@@ -15,6 +15,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import adb, library, youtube
-from .common import DropTable, human_size, message
+from .common import TOP_LEVEL, DropTable, FolderFilter, folder_label, human_size, message
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -50,7 +51,8 @@ class LibraryPanel(QWidget):
         super().__init__()
         self.main = main
         self.directory = directory
-        self.items: list[library.LibraryItem] = []
+        self.all_items: list[library.LibraryItem] = []  # everything, subfolders included
+        self.items: list[library.LibraryItem] = []  # the rows shown (the folder filter applied)
         self._cancel: threading.Event | None = None
         self._busy = False
         self._player = None
@@ -113,19 +115,39 @@ class LibraryPanel(QWidget):
         actions.addStretch()
         for w in (folder_button, trash_button, refresh_button):
             actions.addWidget(w)
+        # --- folders row
+        self.folder_filter = FolderFilter()
+        self.folder_filter.currentIndexChanged.connect(lambda _: self._show_items())
+        new_folder_button = QPushButton("New folder…")
+        new_folder_button.setToolTip("Make a folder inside the one shown")
+        new_folder_button.clicked.connect(self.new_folder)
+        self.move_button = QPushButton("Move to folder")
+        self.move_menu = QMenu(self)
+        self.move_menu.aboutToShow.connect(self._build_move_menu)
+        self.move_button.setMenu(self.move_menu)
+        folders = QHBoxLayout()
+        folders.addWidget(QLabel("Folder:"))
+        folders.addWidget(self.folder_filter)
+        folders.addWidget(new_folder_button)
+        folders.addWidget(self.move_button)
+        folders.addStretch()
+
         self.busy_widgets = [
             import_button,
             self.download_button,
             self.update_button,
             trash_button,
             refresh_button,
+            new_folder_button,
+            self.move_button,
         ]
 
         # --- table
-        self.table = DropTable(0, 4)
-        self.table.setHorizontalHeaderLabels(["Name", "Length", "Size", "Added"])
+        self.table = DropTable(0, 5)
+        self.table.setHorizontalHeaderLabels(["Name", "Folder", "Length", "Size", "Added"])
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setColumnWidth(0, 460)
+        self.table.setColumnWidth(1, 180)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
@@ -133,7 +155,8 @@ class LibraryPanel(QWidget):
         self.table.doubleClicked.connect(lambda _: self.play())
 
         hint = QLabel(
-            f"{directory}  ·  drag audio or video files here to import  ·  "
+            f"{directory}  ·  drag audio or video files here to import (into the folder shown)  ·  "
+            "sounds sent to the phone go into a folder of the same name there  ·  "
             "only download audio you have the rights to use"
         )
         hint.setStyleSheet("color: gray;")
@@ -142,6 +165,7 @@ class LibraryPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.addLayout(yt_row)
         layout.addLayout(actions)
+        layout.addLayout(folders)
         layout.addWidget(self.table)
         layout.addWidget(hint)
 
@@ -176,23 +200,115 @@ class LibraryPanel(QWidget):
 
     # ------------------------------------------------------------------ listing
 
-    def refresh(self, select: Path | None = None) -> None:
+    def refresh(self, select: Path | None = None, show_folder: str | None = None) -> None:
         directory = self.directory
-        self._run(
-            lambda: library.list_library(directory), lambda items: self._populate(items, select)
-        )
 
-    def _populate(self, items, select: Path | None = None) -> None:
+        def work():
+            return library.list_library(directory), library.list_folders(directory)
+
+        self._run(work, lambda result: self._populate(*result, select, show_folder))
+
+    def _populate(self, items, folders, select=None, show_folder: str | None = None) -> None:
+        self.all_items = items
+        self.folder_filter.set_folders(folders)
+        if show_folder is not None and (i := self.folder_filter.findData(show_folder)) >= 0:
+            self.folder_filter.blockSignals(True)
+            self.folder_filter.setCurrentIndex(i)
+            self.folder_filter.blockSignals(False)
+        self._show_items(select)
+
+    def _show_items(self, select: Path | None = None) -> None:
+        """Fill the table with the sounds in the folder the filter shows."""
+        shown = self.folder_filter.folder()
+        items = [it for it in self.all_items if shown is None or it.folder == shown]
         self.items = items
+        self.table.clearSelection()
         self.table.setRowCount(len(items))
         for row, it in enumerate(items):
             added = datetime.fromtimestamp(it.mtime).strftime("%Y-%m-%d %H:%M")
-            values = (it.name, library.format_duration(it.duration), human_size(it.size), added)
+            values = (
+                it.name,
+                folder_label(it.folder),
+                library.format_duration(it.duration),
+                human_size(it.size),
+                added,
+            )
             for col, value in enumerate(values):
                 self.table.setItem(row, col, QTableWidgetItem(value))
             if select is not None and it.path == select:
                 self.table.selectRow(row)
                 self.table.scrollToItem(self.table.item(row, 0))
+
+    def target_folder(self) -> Path:
+        """Where new sounds go: the folder shown (the top level when showing all)."""
+        return library.folder_path(self.directory, self.folder_filter.target())
+
+    # ------------------------------------------------------------------ folders
+
+    def new_folder(self) -> None:
+        if self._busy:
+            return
+        parent = self.folder_filter.target()
+        where = f" inside “{folder_label(parent)}”" if parent else ""
+        name, ok = QInputDialog.getText(self, "New folder", f"Name of the new folder{where}:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if not library.valid_folder_name(name):
+            message(
+                self,
+                "New folder",
+                "That name can't be used for a folder. Avoid \\ / : * ? \" < > | and names "
+                "starting with a dot.",
+            )
+            return
+        folder = f"{parent}/{name}" if parent else name
+        if folder.count("/") + 1 > adb.MAX_SUBFOLDER_DEPTH:
+            message(
+                self,
+                "New folder",
+                f"Folders can be at most {adb.MAX_SUBFOLDER_DEPTH} levels deep.",
+            )
+            return
+        try:
+            library.make_folder(self.directory, folder)
+        except (library.LibraryError, OSError) as exc:
+            self.main.show_error(exc)
+            return
+        self.main.status(f"Made the folder {folder_label(folder)}.")
+        self.refresh(show_folder=folder)
+
+    def _build_move_menu(self) -> None:
+        self.move_menu.clear()
+        if not self._selected():
+            self.move_menu.addAction("Select sounds in the list first").setEnabled(False)
+            return
+        self.move_menu.addAction(TOP_LEVEL, lambda: self.move_to(""))
+        for folder in library.list_folders(self.directory):
+            self.move_menu.addAction(folder_label(folder), lambda f=folder: self.move_to(f))
+
+    def move_to(self, folder: str) -> None:
+        selected = self._selected()
+        if not selected or self._busy:
+            return
+        self.stop()  # release a file that is playing so it can be moved
+        directory = self.directory
+        moved: list[Path] = []
+
+        def work():
+            for it in selected:
+                moved.append(library.move_to_folder(it.path, directory, folder))
+
+        def done(_):
+            where = folder_label(folder) if folder else "the top level"
+            self.main.status(f"Moved {len(moved)} sound(s) to {where}.")
+            self.refresh(select=moved[-1] if moved else None)
+
+        def failed(exc):
+            self.main.show_error(exc)
+            self.refresh()
+
+        self._run(work, done, failed)
 
     # ------------------------------------------------------------------ import
 
@@ -205,7 +321,7 @@ class LibraryPanel(QWidget):
             message(self, "Download", str(exc))
             return
         self._cancel = threading.Event()
-        cancel, directory, progress = self._cancel, self.directory, self._progress
+        cancel, directory, progress = self._cancel, self.target_folder(), self._progress
         self.bar.setValue(0)
         self.bar.show()
         self.cancel_button.show()
@@ -283,12 +399,12 @@ class LibraryPanel(QWidget):
             message(self, "Not audio or video", "Skipping:\n\n" + "\n".join(skipped))
         if not files:
             return
-        directory = self.directory
+        directory, folder = self.directory, self.folder_filter.target()
         added: list[Path] = []
 
         def work():
             for p in files:
-                added.append(library.import_file(p, directory))
+                added.append(library.import_file(p, directory, folder))
 
         def done(_):
             self.main.status(f"Imported {len(added)} file(s) into the library.")
@@ -344,14 +460,17 @@ class LibraryPanel(QWidget):
             message(self, "Edit", "Select a sound in the list first.")
             return
         self.stop()
-        dialog = EditorDialog(self.main, selected[0].path, self.directory, self)
+        # The edited copy is saved next to the original, in the same folder.
+        dialog = EditorDialog(self.main, selected[0].path, selected[0].path.parent, self)
         if dialog.exec() and dialog.saved_path is not None:
             self.main.status(f"Saved {dialog.saved_path.name} to the library.")
             self.refresh(select=dialog.saved_path)
 
     def open_folder(self) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.directory)))
+        """Open the folder shown (the library itself when showing all) in Explorer."""
+        folder = self.target_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def trash(self) -> None:
         selected = self._selected()

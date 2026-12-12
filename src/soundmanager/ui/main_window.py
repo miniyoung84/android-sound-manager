@@ -32,9 +32,11 @@ from .app_sounds_panel import AppSoundsPanel
 from .common import (
     AUDIO_EXTENSIONS,
     DropTable,
+    FolderFilter,
     PhonePanel,
     error_text,
     escape,
+    folder_label,
     human_size,
     message,
 )
@@ -73,7 +75,8 @@ class FolderPanel(PhonePanel):
         self.folder = folder
         self.remote_dir = remote_dir
         self.sound, self.sound_name = FOLDER_SOUND[folder]
-        self.files: list[adb.RemoteFile] = []
+        self.all_files: list[adb.RemoteFile] = []  # everything, subfolders included
+        self.files: list[adb.RemoteFile] = []  # the rows shown (the folder filter applied)
         self.keys: list[str] = []
         self.defaults: dict[str, phone_sounds.DefaultSound] = {}
         self.undo_snapshot: phone_sounds.Snapshot | None = None
@@ -81,10 +84,14 @@ class FolderPanel(PhonePanel):
         self.undo_text = ""
         self._refresh_token = 0
 
-        self.table = DropTable(0, 4)
-        self.table.setHorizontalHeaderLabels(["Name", "Default", "Size", "Modified"])
+        self.folder_filter = FolderFilter()
+        self.folder_filter.currentIndexChanged.connect(lambda _: self._show_files())
+
+        self.table = DropTable(0, 5)
+        self.table.setHorizontalHeaderLabels(["Name", "Folder", "Default", "Size", "Modified"])
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setColumnWidth(0, 420)
+        self.table.setColumnWidth(1, 180)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
@@ -101,6 +108,9 @@ class FolderPanel(PhonePanel):
             btn.clicked.connect(slot)
             buttons.addWidget(btn)
             self.action_widgets.append(btn)
+        buttons.addSpacing(12)
+        buttons.addWidget(QLabel("Folder:"))
+        buttons.addWidget(self.folder_filter)
         buttons.addStretch()
 
         # Changing a default is always: open menu -> pick an entry -> confirm. Never one click.
@@ -117,7 +127,10 @@ class FolderPanel(PhonePanel):
         self.current_label = QLabel()
         self.current_label.setTextFormat(Qt.TextFormat.RichText)
         self.current_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        hint = QLabel(f"{remote_dir}  ·  drag audio files here to upload")
+        hint = QLabel(
+            f"{remote_dir}  ·  drag audio files here to upload (into the folder shown; sounds "
+            "from the PC library keep their library folder)"
+        )
         hint.setStyleSheet("color: gray;")
 
         layout = QVBoxLayout(self)
@@ -141,8 +154,9 @@ class FolderPanel(PhonePanel):
 
     def clear(self) -> None:
         self._refresh_token += 1
-        self.files, self.keys, self.defaults = [], [], {}
+        self.all_files, self.files, self.keys, self.defaults = [], [], [], {}
         self.table.setRowCount(0)
+        self.folder_filter.set_folders([])
         self.current_label.clear()
         self.set_busy(False)
 
@@ -168,31 +182,60 @@ class FolderPanel(PhonePanel):
         self.run(work, done)
 
     def _populate(self, files, keys, defaults) -> None:
-        self.files, self.keys, self.defaults = files, keys, defaults
+        self.all_files, self.keys, self.defaults = files, keys, defaults
         parts = []
         for key, d in defaults.items():
             prefix = "" if len(keys) == 1 else f"{_slot_label(key, keys)}: "
             parts.append(f"{prefix}<b>{escape(d.title)}</b>")
         text = f"Current {self.sound_name}: " + "  ·  ".join(parts) if parts else ""
         self.current_label.setText(text)
+        self.folder_filter.set_folders(sorted({f.subfolder for f in files} - {""}, key=str.lower))
+        self._show_files()
+
+    def _show_files(self) -> None:
+        """Fill the table with the files in the folder the filter shows."""
+        shown = self.folder_filter.folder()
+        files = [f for f in self.all_files if shown is None or f.subfolder == shown]
+        self.files = files
 
         slots_by_path: dict[str, list[str]] = {}
-        for key, d in defaults.items():
+        for key, d in self.defaults.items():
             if d.path:
-                slots_by_path.setdefault(d.path, []).append(_slot_label(key, keys))
+                slots_by_path.setdefault(d.path, []).append(_slot_label(key, self.keys))
 
         bold = QFont()
         bold.setBold(True)
+        self.table.clearSelection()
         self.table.setRowCount(len(files))
         for row, f in enumerate(files):
             when = datetime.fromtimestamp(f.mtime).strftime("%Y-%m-%d %H:%M")
             slots = slots_by_path.get(phone_sounds.to_storage_path(f.path), [])
             marker = ("★ " + ", ".join(slots)) if slots else ""
-            for col, value in enumerate((f.name, marker, human_size(f.size), when)):
+            values = (f.name, folder_label(f.subfolder), marker, human_size(f.size), when)
+            for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if slots:
                     item.setFont(bold)
                 self.table.setItem(row, col, item)
+
+    def target_dir(self, local: Path | None = None) -> str:
+        """Where to upload *local*: a sound from the PC library goes into the subfolder of the
+        same name as its library folder; anything else into the folder shown."""
+        subfolder = None
+        if local is not None:
+            subfolder = library.library_folder(local, self.main.library_panel.directory)
+        if subfolder is None:
+            subfolder = self.folder_filter.target()
+        if not subfolder:
+            return self.remote_dir
+        # Use the phone's own spelling if it already has this folder as "cartoons" or so.
+        known = {adb.name_key(f.subfolder): f.subfolder for f in self.all_files if f.subfolder}
+        return f"{self.remote_dir}/{known.get(adb.name_key(subfolder), subfolder)}"
+
+    def names_in(self, remote_dir: str) -> set[str]:
+        """Names (as adb.name_key) of the files known to be in *remote_dir*."""
+        key = adb.name_key(remote_dir)
+        return {adb.name_key(f.name) for f in self.all_files if adb.name_key(f.directory) == key}
 
     # ------------------------------------------------------------------ defaults
 
@@ -264,12 +307,16 @@ class FolderPanel(PhonePanel):
                 "The phone you chose isn't connected any more, so nothing was sent or changed.",
             )
             return
-        remote_dir = self.remote_dir
+        remote_dir, top = self.target_dir(local), self.remote_dir
 
         def upload() -> str:
-            existing = {f.name.lower() for f in dev.list_dir(remote_dir)}
+            key = adb.name_key(remote_dir)
+            existing = {
+                adb.name_key(f.name) for f in dev.list_dir(top) if adb.name_key(f.directory) == key
+            }
             name = adb.unique_remote_name(adb.safe_local_name(local.name), existing)
-            return dev.push(local, remote_dir, name=name)
+            # Never replace a file: the phone itself double-checks the name is free.
+            return dev.push(local, remote_dir, name=name, replace=False)
 
         self._apply_default(keys, upload)
 
@@ -346,19 +393,21 @@ class FolderPanel(PhonePanel):
             )
         if not local:
             return
-        # Phone storage is case-insensitive, so compare names that way.
-        existing = {f.name.lower() for f in self.files}
-        clashes = [p.name for p in local if p.name.lower() in existing]
+        targets = [(p, self.target_dir(p)) for p in local]
+        clashes = [
+            p.name if d == self.remote_dir else f"{d[len(self.remote_dir) + 1 :]}/{p.name}"
+            for p, d in targets
+            if adb.name_key(p.name) in self.names_in(d)  # compared the way the phone does
+        ]
         if clashes:
             text = "These already exist on the phone and will be replaced:\n\n" + "\n".join(clashes)
             if not _message(self, "Replace files?", text, ask=True):
                 return
 
-        remote_dir = self.remote_dir
         uploaded: list[str] = []
 
         def work():
-            for p in local:
+            for p, remote_dir in targets:
                 dev.push(p, remote_dir)
                 uploaded.append(p.name)
 
@@ -390,7 +439,7 @@ class FolderPanel(PhonePanel):
         selected = self._selected()
         if not dev or not selected:
             return
-        names = "\n".join(f.name for f in selected)
+        names = "\n".join(f"{f.subfolder}/{f.name}" if f.subfolder else f.name for f in selected)
         if not _message(self, "Delete from phone", f"Delete from the phone?\n\n{names}", ask=True):
             return
         self.run(lambda: [dev.delete(f.path) for f in selected], lambda _: self.refresh())

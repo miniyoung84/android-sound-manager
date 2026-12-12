@@ -22,6 +22,7 @@ USB-connected Android phone, from both the desktop and the phone.
 | ✅ | Extract audio from video files, keeping the original quality when possible | Desktop |
 | ✅ | Download audio from YouTube and other video sites (progress, cancel, size/length limits) | Desktop |
 | ✅ | Local sound library: preview, import by drag-and-drop, send to the phone | Desktop |
+| ✅ | Organize sounds in folders (up to 3 levels) on the PC and the phone; a library folder is mirrored on the phone | Both |
 | ✅ | Waveform editor: trim, fade, volume, loudness normalize, preview, undo/redo | Desktop |
 | ✅ | Set the default ringtone, notification, and alarm sounds (per SIM, with Undo) | Desktop |
 | ✅ | Per-contact ringtones (search, batch apply, Undo) | Desktop |
@@ -50,7 +51,8 @@ select it with one tap.
   land as `.part` files first. Multi-setting changes (default sounds) are written in one command
   and journaled on the PC; if a disconnect interrupts one, it is rolled back when the phone
   reconnects. Contact ringtone changes are single atomic writes.
-- **Scope:** the app only writes to the phone's three sound folders, the sound settings, and
+- **Scope:** the app only writes to the phone's three sound folders (and plain, visible
+  subfolders of them, at most 3 levels deep), the sound settings, and
   contacts' ringtone field. Everything sent to the phone is validated and shell-quoted.
 - **Downloads and imports:** only http(s) links, one video per link, size and length limits,
   partial downloads kept in a temp folder, ffmpeg inputs forced to local files, and phone file
@@ -114,6 +116,9 @@ Roughly in build order. Check items off as they land.
 - [x] Import from a local video or audio file (extract audio; copy without re-encoding when possible)
 - [x] Local library folder (`%USERPROFILE%\Music\Android Sound Manager`) shown as its own tab,
       with preview playback, drag-and-drop import, Recycle Bin delete, and "Send to phone"
+- [x] Folders: filter by folder, make folders and move sounds between them in the library;
+      sounds sent to the phone land in the folder of the same name, and the phone tabs,
+      contacts, backups and the phone app all see subfolders
 - [x] Keep yt-dlp up to date ("Update downloader" button; Dependabot also proposes updates)
 
 ### Milestone 4: Editor

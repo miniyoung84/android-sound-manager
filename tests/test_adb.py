@@ -103,3 +103,64 @@ def test_install_and_uninstall_are_checked():
         Dev("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]").install(Path("app.apk"))
     with pytest.raises(AdbError):
         ok.uninstall("com.example; rm -rf /")
+
+
+class _ShellRecorder:
+    """Stands in for AdbDevice.shell: records commands and returns canned output."""
+
+    def __init__(self, output: str = ""):
+        self.output = output
+        self.commands: list[str] = []
+
+    def __call__(self, command: str, timeout: float = 60) -> str:
+        self.commands.append(command)
+        return self.output
+
+
+def _device(output: str = ""):
+    from soundmanager.adb import AdbDevice
+
+    dev = AdbDevice("FAKE1")
+    dev.shell = _ShellRecorder(output)
+    return dev
+
+
+def test_list_dir_includes_subfolders_but_nothing_hidden_or_too_deep():
+    dev = _device(
+        "10|1700000000|/sdcard/Ringtones/z top.mp3\n"
+        "11|1700000000|/sdcard/Ringtones/Games/b.ogg\n"
+        "12|1700000000|/sdcard/Ringtones/Games/Zelda/a.ogg\n"
+        "13|1700000000|/sdcard/Ringtones/A/B/C/deepest allowed.ogg\n"
+        "14|1700000000|/sdcard/Ringtones/A/B/C/D/too deep.ogg\n"
+        "15|1700000000|/sdcard/Ringtones/.thumbnails/x.ogg\n"
+        "16|1700000000|/sdcard/Ringtones/Games/.abc.asm-part\n"
+    )
+    files = dev.list_dir("/sdcard/Ringtones")
+    assert [(f.subfolder, f.name) for f in files] == [
+        ("", "z top.mp3"),  # top level first, then each folder by name
+        ("A/B/C", "deepest allowed.ogg"),
+        ("Games", "b.ogg"),
+        ("Games/Zelda", "a.ogg"),
+    ]
+    assert "-maxdepth 4" in dev.shell.commands[0]
+
+
+def test_delete_removes_emptied_subfolders_but_never_the_sound_folder():
+    import pytest
+
+    from soundmanager.adb import AdbError
+
+    dev = _device()
+    dev.delete("/sdcard/Notifications/Cartoons/Old/x.ogg")
+    assert dev.shell.commands[0] == "rm -f /sdcard/Notifications/Cartoons/Old/x.ogg"
+    tidy = dev.shell.commands[1]
+    assert tidy.index("Cartoons/Old") < tidy.index("rmdir /sdcard/Notifications/Cartoons ")
+    assert "rmdir /sdcard/Notifications " not in tidy and "rmdir -p" not in tidy
+
+    dev = _device()
+    dev.delete("/sdcard/Notifications/x.ogg")
+    assert dev.shell.commands == ["rm -f /sdcard/Notifications/x.ogg"]
+    with pytest.raises(AdbError):
+        dev.delete("/sdcard/Notifications/../DCIM/x.jpg")
+    with pytest.raises(AdbError):
+        dev.delete("/sdcard/Notifications/.hidden/x.ogg")

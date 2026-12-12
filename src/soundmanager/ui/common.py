@@ -7,12 +7,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QMessageBox, QTableWidget, QWidget
+from PySide6.QtWidgets import QComboBox, QMessageBox, QTableWidget, QWidget
 
 from .. import adb
 from ..audio import AudioError
 from ..backup import BackupError
 from ..companion import CompanionError
+from ..library import LibraryError
 from ..tools import ToolNotFoundError
 from ..youtube import YoutubeError
 
@@ -64,11 +65,54 @@ def error_text(exc: BaseException) -> str:
             ToolNotFoundError,
             CompanionError,
             BackupError,
+            LibraryError,
             OSError,
         ),
     ):
         return str(exc)
     return f"{type(exc).__name__}: {exc}"
+
+
+ALL_FOLDERS = "All folders"
+TOP_LEVEL = "Top level"
+
+
+class FolderFilter(QComboBox):
+    """Picks which folder a sound list shows: every folder, the top level, or one subfolder.
+
+    folder() is None for "All folders", "" for the top level, else the subfolder ("A/B").
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumWidth(220)
+        self.setToolTip("Show the sounds in one folder")
+        self.set_folders([])
+
+    def folder(self) -> str | None:
+        return self.currentData()
+
+    def set_folders(self, folders: list[str]) -> None:
+        """Offer *folders*, keeping the current choice if it still exists. Emits no signal."""
+        current = self.currentData() if self.count() else None
+        self.blockSignals(True)
+        self.clear()
+        self.addItem(ALL_FOLDERS, None)
+        if folders:
+            self.addItem(TOP_LEVEL, "")
+            for f in folders:
+                self.addItem(folder_label(f), f)
+        i = self.findData(current) if current is not None else 0
+        self.setCurrentIndex(max(i, 0))
+        self.blockSignals(False)
+
+    def target(self) -> str:
+        """Where new sounds go: the folder shown, or the top level when showing all."""
+        return self.folder() or ""
+
+
+def folder_label(folder: str) -> str:
+    return folder.replace("/", "  ›  ")
 
 
 def summarize(lines: list[str], limit: int = 12) -> str:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import posixpath
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -35,12 +34,12 @@ class PhoneWithFiles(FakePhone):
     def list_dir(self, remote_dir):
         if not self.connected:
             raise self._gone()
-        files = [
+        files = [  # like the real phone: subfolders included
             adb.RemoteFile(p, len(b), 0)
             for p, b in self.files.items()
-            if posixpath.dirname(p) == remote_dir
+            if p.startswith(remote_dir + "/") and adb.is_in_sound_folder(p)
         ]
-        return sorted(files, key=lambda f: f.name.lower())
+        return sorted(files, key=lambda f: (f.subfolder.lower(), f.name.lower()))
 
     def pull(self, remote, local_dir: Path) -> Path:
         if not self.connected:
@@ -50,10 +49,20 @@ class PhoneWithFiles(FakePhone):
         dest.write_bytes(self.files[remote])
         return dest
 
-    def push(self, local: Path, remote_dir: str, name: str | None = None) -> str:
+    def push(
+        self, local: Path, remote_dir: str, name: str | None = None, replace: bool = True
+    ) -> str:
         if not self.connected:
             raise self._gone()
-        remote = f"{remote_dir}/{name or local.name}"
+        name = name or local.name
+        if not replace:  # like the real phone: a taken name (any spelling) gets "(2)" etc.
+            taken = {adb.name_key(p) for p in self.files}
+            stem, _, ext = name.rpartition(".")
+            n = 2
+            while adb.name_key(f"{remote_dir}/{name}") in taken:
+                name = f"{stem} ({n}).{ext}"
+                n += 1
+        remote = f"{remote_dir}/{name}"
         assert adb.is_in_sound_folder(remote)
         self._wrote()
         self._store(remote, local.read_bytes())
@@ -241,6 +250,58 @@ def manifest(**over):
 def test_valid_manifest_parses():
     m = backup.parse_manifest(manifest())
     assert m.defaults["ringtone"] == backup.SoundRef("Ringtones", "a.mp3")
+    nested = {"folder": "Ringtones", "file": "Games/Zelda/a.mp3"}
+    m = backup.parse_manifest(
+        manifest(files=[{**nested, "size": 3}], defaults={"ringtone": nested})
+    )
+    ref = m.defaults["ringtone"]
+    assert ref.directory == "/sdcard/Ringtones/Games/Zelda" and ref.name == "a.mp3"
+
+
+def test_backup_and_restore_keep_subfolders(tmp_path):
+    source = PhoneWithFiles(
+        {
+            "/sdcard/Notifications/Cartoons/bravo.ogg": BRAVO,
+            "/sdcard/Notifications/bravo.ogg": ALPHA,  # same name, other folder: a different sound
+            "/sdcard/Notifications/.private/secret.ogg": b"hidden",
+        }
+    )
+    ps.set_default(source, "notification_sound", "/sdcard/Notifications/Cartoons/bravo.ogg")
+    dest = tmp_path / "backup.zip"
+    summary = backup.create_backup(source, dest)
+    assert summary.files == 2 and summary.defaults == 1
+    with zipfile.ZipFile(dest) as zf:
+        assert zf.read("Notifications/Cartoons/bravo.ogg") == BRAVO
+        assert not any(".private" in n for n in zf.namelist())
+
+    # The new phone already has a different "bravo.ogg" in that folder: it is kept.
+    phone = PhoneWithFiles({"/sdcard/Notifications/Cartoons/bravo.ogg": b"someone else's"})
+    with backup.open_backup(dest) as zf:
+        plan = backup.plan_restore(phone, backup.read_manifest(zf))
+    backup.restore(phone, dest, plan, Journal(tmp_path / "j"))
+    assert phone.files["/sdcard/Notifications/Cartoons/bravo.ogg"] == b"someone else's"
+    assert phone.files["/sdcard/Notifications/Cartoons/bravo (2).ogg"] == BRAVO
+    assert phone.files["/sdcard/Notifications/bravo.ogg"] == ALPHA
+    assert ps.get_default(phone, "notification_sound").path == (
+        "/storage/emulated/0/Notifications/Cartoons/bravo (2).ogg"
+    )
+    with backup.open_backup(dest) as zf:  # running it again finds nothing left to do
+        assert backup.plan_restore(phone, backup.read_manifest(zf)).is_empty()
+
+
+def test_restore_never_replaces_a_file_the_plan_missed(saved, tmp_path, monkeypatch):
+    # The phone has a file the plan didn't know about (e.g. spelled in a way only the phone
+    # treats as the same name). The phone refuses to replace it; the restore uses a free name.
+    phone = PhoneWithFiles({"/sdcard/Ringtones/ALPHA: THEME.mp3": b"someone else's"})
+    real_list = phone.list_dir
+    monkeypatch.setattr(phone, "list_dir", lambda d: [])
+    with backup.open_backup(saved) as zf:
+        plan = backup.plan_restore(phone, backup.read_manifest(zf))
+    monkeypatch.setattr(phone, "list_dir", real_list)
+    backup.restore(phone, saved, plan, Journal(tmp_path / "j"))
+    assert phone.files["/sdcard/Ringtones/ALPHA: THEME.mp3"] == b"someone else's"
+    assert phone.files["/sdcard/Ringtones/Alpha: theme (2).mp3"] == ALPHA
+    assert phone.ringtone_file("ringtone") == "Alpha: theme (2).mp3"
 
 
 @pytest.mark.parametrize(
@@ -250,6 +311,13 @@ def test_valid_manifest_parses():
         {"version": 99},
         {"files": [{"folder": "Ringtones", "file": "../../evil.mp3", "size": 3}]},
         {"files": [{"folder": "Ringtones", "file": "..\\evil.mp3", "size": 3}]},
+        {"files": [{"folder": "Ringtones", "file": "sub/../../evil.mp3", "size": 3}]},
+        {"files": [{"folder": "Ringtones", "file": "sub/./a.mp3", "size": 3}]},
+        {"files": [{"folder": "Ringtones", "file": "sub//a.mp3", "size": 3}]},
+        {"files": [{"folder": "Ringtones", "file": "/a.mp3", "size": 3}]},
+        {"files": [{"folder": "Ringtones", "file": ".hidden/a.mp3", "size": 3}]},
+        {"files": [{"folder": "Ringtones", "file": "A/B/C/D/a.mp3", "size": 3}]},  # too deep
+        {"files": [{"folder": "Ringtones", "file": "sub/", "size": 3}]},
         {"files": [{"folder": "Download", "file": "a.mp3", "size": 3}]},
         {"files": [{"folder": "Ringtones", "file": ".hidden", "size": 3}]},
         {"files": [{"folder": "Ringtones", "file": "a.mp3", "size": 10**12}]},

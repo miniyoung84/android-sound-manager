@@ -167,3 +167,58 @@ def test_update_downloader_reports_pip_failure(monkeypatch):
     monkeypatch.setattr(youtube.subprocess, "run", lambda *a, **k: Failed())
     with pytest.raises(youtube.YoutubeError, match="network is unreachable"):
         youtube.update_downloader()
+
+
+def test_list_library_includes_subfolders_top_level_first(tmp_path):
+    lib = tmp_path / "lib"
+    for rel in ("z.mp3", "Cartoons/b.ogg", "Cartoons/Old/a.ogg", "A/B/C/deep.ogg"):
+        (lib / rel).parent.mkdir(parents=True, exist_ok=True)
+        (lib / rel).write_bytes(b"x")
+    (lib / "A/B/C/D").mkdir()
+    (lib / "A/B/C/D/too deep.ogg").write_bytes(b"x")
+    (lib / ".cache").mkdir()
+    (lib / ".cache/hidden.ogg").write_bytes(b"x")
+    items = library.list_library(lib, with_duration=False)
+    assert [(i.folder, i.name) for i in items] == [
+        ("", "z.mp3"),
+        ("A/B/C", "deep.ogg"),
+        ("Cartoons", "b.ogg"),
+        ("Cartoons/Old", "a.ogg"),
+    ]
+    assert library.list_folders(lib) == ["A", "A/B", "A/B/C", "Cartoons", "Cartoons/Old"]
+
+
+def test_folder_names_can_never_leave_the_library(tmp_path):
+    lib = tmp_path / "lib"
+    for bad in ("..", "../x", "a/../../x", ".hidden", "a\\b", "C:", "con", "a/", "/a", "a//b",
+                "A/B/C/D"):  # fmt: skip
+        with pytest.raises(library.LibraryError):
+            library.make_folder(lib, bad)
+    assert not (tmp_path / "x").exists()
+    assert library.make_folder(lib, "Cartoons/Old") == lib / "Cartoons" / "Old"
+    assert library.valid_folder_name("SpongeBob SquarePants")
+    assert not library.valid_folder_name("a:b")  # fine on the phone, not on Windows
+
+
+def test_move_to_folder_never_overwrites(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "tone.mp3").write_bytes(b"one")
+    library.make_folder(lib, "Cartoons")
+    (lib / "Cartoons" / "tone.mp3").write_bytes(b"two")
+    moved = library.move_to_folder(lib / "tone.mp3", lib, "Cartoons")
+    assert moved == lib / "Cartoons" / "tone (2).mp3" and moved.read_bytes() == b"one"
+    assert (lib / "Cartoons" / "tone.mp3").read_bytes() == b"two"
+    back = library.move_to_folder(moved, lib, "")
+    assert back == lib / "tone (2).mp3"
+
+
+def test_import_into_a_folder_and_library_folder(tmp_path):
+    lib = tmp_path / "lib"
+    mp3 = make_media(tmp_path / "b.mp3", "-f", "lavfi", "-i", "sine=duration=1")
+    out = library.import_file(mp3, lib, "Cartoons")
+    assert out == lib / "Cartoons" / "b.mp3"
+    assert library.import_file(out, lib) == out  # already in the library: left where it is
+    assert library.library_folder(out, lib) == "Cartoons"
+    assert library.library_folder(lib / "top.mp3", lib) == ""
+    assert library.library_folder(mp3, lib) is None  # not in the library

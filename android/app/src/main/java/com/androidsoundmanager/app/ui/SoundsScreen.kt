@@ -29,6 +29,10 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
@@ -90,6 +94,8 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
     var message by remember { mutableStateOf<String?>(null) }
     var editor by remember { mutableStateOf<EditorSource?>(null) }
     var selectId by remember { mutableStateOf<Long?>(null) } // select a just-saved sound
+    // Subfolders start closed so a big collection stays easy to scan; kept while browsing.
+    var openFolders by remember(type) { mutableStateOf(setOf<String>()) }
 
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) editor = EditorSource(uri, repo.displayTitle(uri), isCopy = false)
@@ -120,6 +126,7 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
         current = def
         val wanted = selectId ?: selected?.id
         selected = wanted?.let { id -> list.firstOrNull { it.id == id } }
+        selected?.folder?.takeIf { it.isNotEmpty() }?.let { openFolders = openFolders + it }
         selectId = null
     }
     // Re-check after returning from Settings (permission) or another app (new files).
@@ -145,7 +152,13 @@ fun SoundsScreen(type: SoundType, selectOnLoad: Long? = null, onSelectedOnLoad: 
         val twoPane = maxWidth >= TwoPaneWidth
         val list = @Composable { modifier: Modifier ->
             Box(modifier) {
-                SoundList(type, sounds, current, selected?.id, player, Modifier.fillMaxSize()) {
+                SoundList(
+                    type, sounds, current, selected?.id, player, openFolders,
+                    onToggleFolder = { f ->
+                        openFolders = if (f in openFolders) openFolders - f else openFolders + f
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                ) {
                     selected = it
                 }
                 if (canSave) {
@@ -234,10 +247,14 @@ private fun SoundList(
     current: CurrentDefault?,
     selectedId: Long?,
     player: PreviewPlayer,
+    openFolders: Set<String>,
+    onToggleFolder: (String) -> Unit,
     modifier: Modifier,
     onSelect: (Sound) -> Unit,
 ) {
     val currentSound = current?.mediaId?.let { id -> sounds.firstOrNull { it.id == id } }
+    // The list arrives sorted: top-level sounds first, then each subfolder.
+    val groups = sounds.groupBy { it.folder }
     LazyColumn(
         modifier,
         contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp),
@@ -255,14 +272,74 @@ private fun SoundList(
                 )
             }
         }
-        items(sounds, key = { it.id }) { s ->
-            RowCard(
-                selected = s.id == selectedId,
-                onClick = { onSelect(s) },
-                leading = { PlayButton(player.playing == s.uri) { player.toggle(s.uri) } },
-                title = s.title,
-                subtitle = formatDuration(s.durationMs),
-                trailing = if (current?.mediaId == s.id) ({ Pill("Current") }) else null,
+        for ((folder, inFolder) in groups) {
+            val open = folder.isEmpty() || folder in openFolders
+            if (folder.isNotEmpty()) {
+                item(key = "folder:$folder") {
+                    FolderHeader(
+                        name = folder.replace("/", " › "),
+                        count = inFolder.size,
+                        open = open,
+                        hasCurrent = inFolder.any { it.id == current?.mediaId },
+                        onClick = { onToggleFolder(folder) },
+                    )
+                }
+            }
+            if (open) {
+                items(inFolder, key = { it.id }) { s ->
+                    RowCard(
+                        selected = s.id == selectedId,
+                        onClick = { onSelect(s) },
+                        leading = { PlayButton(player.playing == s.uri) { player.toggle(s.uri) } },
+                        title = s.title,
+                        subtitle = formatDuration(s.durationMs),
+                        trailing = if (current?.mediaId == s.id) ({ Pill("Current") }) else null,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** A subfolder's title row: tap to show or hide the sounds in it. */
+@Composable
+private fun FolderHeader(
+    name: String,
+    count: Int,
+    open: Boolean,
+    hasCurrent: Boolean,
+    onClick: () -> Unit,
+) {
+    Card(
+        onClick = onClick,
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                if (open) Icons.Rounded.FolderOpen else Icons.Rounded.Folder,
+                contentDescription = null,
+            )
+            Text(
+                name,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (hasCurrent) Pill("Current")
+            Text("$count", style = MaterialTheme.typography.labelLarge)
+            Icon(
+                if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (open) "Hide sounds" else "Show sounds",
             )
         }
     }
@@ -356,7 +433,7 @@ private fun SoundDetail(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    sound.fileName,
+                    if (sound.folder.isEmpty()) sound.fileName else "${sound.folder}/${sound.fileName}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

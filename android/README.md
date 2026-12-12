@@ -5,7 +5,8 @@ Kotlin + Jetpack Compose app that manages sounds on the phone itself.
 ## What it does (first version)
 
 - **Ringtones / Notifications / Alarms tabs:** list the sounds in each folder, preview them, and
-  see which one is the current default (★).
+  see which one is the current default (★). Sounds in subfolders are grouped under a folder
+  row you tap to open or close.
 - **Set as default:** button, then a confirmation. The first time, Android asks you to allow
   "Modify system settings" (the app explains why first).
 - **Contacts tab:** search contacts, pick a ringtone for one (preview while choosing), confirm,

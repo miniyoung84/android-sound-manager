@@ -38,9 +38,53 @@ class FakeTransport(adb.AdbDevice):
             return ""
         raise AssertionError(args)
 
+    def _find(self, path: str) -> str | None:
+        """The stored file *path* names. Like phone storage, names match ignoring case and
+        Unicode spelling (composed or decomposed accents)."""
+        key = adb.name_key(path)
+        return next((p for p in self.files if adb.name_key(p) == key), None)
+
+    def _is_dir(self, path: str) -> bool:
+        key = adb.name_key(path) + "/"
+        return any(adb.name_key(p).startswith(key) for p in self.files)
+
+    def _mv(self, src: str, dest: str) -> None:
+        if self.fail_on == "mv":
+            raise self._gone()
+        data = self.files.pop(src)
+        if (old := self._find(dest)) is not None:
+            del self.files[old]  # replaced, keeping the existing spelling like real storage
+            dest = old
+        self.files[dest] = data
+
+    def _if_taken_else_mv(self, command: str) -> str:
+        """`if [ -d X ]; then echo T; else mv -f A X; fi` (or `[ -e X ] || [ -L X ]`)."""
+        import shlex
+
+        toks = list(shlex.shlex(command, posix=True, punctuation_chars=";|"))
+        then, els = toks.index("then"), toks.index("else")
+        cond = toks[1 : then - 1]
+        taken = False
+        for i in range(0, len(cond), 5):  # "[", flag, path, "]", "||"
+            _, flag, path, _ = cond[i : i + 4]
+            taken |= (
+                self._is_dir(path)
+                if flag == "-d"
+                else (self._find(path) is not None or self._is_dir(path))
+            )
+        if taken:
+            assert toks[then + 1] == "echo"
+            return toks[then + 2] + "\n"
+        mv = toks[els + 1 : toks.index(";", els)]
+        assert mv[:2] == ["mv", "-f"]
+        self._mv(mv[2], mv[3])
+        return ""
+
     def shell(self, command, timeout=60):
         import shlex
 
+        if command.startswith("if "):
+            return self._if_taken_else_mv(command)
         argv = shlex.split(command)
         if argv[0] == "mkdir":
             return ""
@@ -48,9 +92,7 @@ class FakeTransport(adb.AdbDevice):
             data = self.files.get(argv[3])
             return f"{len(data)}\n" if data is not None else ""
         if argv[0] == "mv":
-            if self.fail_on == "mv":
-                raise self._gone()
-            self.files[argv[3]] = self.files.pop(argv[2])
+            self._mv(argv[2], argv[3])
             return ""
         if argv[:2] == ["am", "broadcast"]:
             if self.fail_on:
@@ -102,6 +144,38 @@ def test_upload_interrupted_keeps_original_file(song, where):
     assert phone.files[FINAL] == b"old"  # original untouched
     leftovers = [p for p in phone.files if p != FINAL]
     assert all(Path(p).name.startswith(".") and p.endswith(adb.PARTIAL_SUFFIX) for p in leftovers)
+
+
+def test_no_replace_upload_never_replaces_a_differently_spelled_name(song):
+    # The phone already has these, spelled differently from the upload ("tone.mp3" into
+    # "cartoons" vs "Cartoons", and an accented name in its other Unicode spelling).
+    phone = FakeTransport(
+        {
+            "/sdcard/Ringtones/cartoons/TONE.mp3": b"someone else's",
+            "/sdcard/Ringtones/cartoons/tone (2).mp3": b"another",
+            "/sdcard/Ringtones/Café/ping.ogg": b"accent",
+        }
+    )
+    path = phone.push(song, "/sdcard/Ringtones/Cartoons", replace=False)
+    assert path == "/sdcard/Ringtones/Cartoons/tone (3).mp3"
+    assert phone.files["/sdcard/Ringtones/cartoons/TONE.mp3"] == b"someone else's"
+    assert phone.files["/sdcard/Ringtones/cartoons/tone (2).mp3"] == b"another"
+
+    ping = song.with_name("ping.ogg")
+    ping.write_bytes(b"new ping")
+    path = phone.push(ping, "/sdcard/Ringtones/Café", replace=False)
+    assert path.endswith("/ping (2).ogg")
+    assert phone.files["/sdcard/Ringtones/Café/ping.ogg"] == b"accent"
+    assert not any(p.endswith(adb.PARTIAL_SUFFIX) for p in phone.files)
+
+
+def test_upload_never_lands_inside_a_folder_of_the_same_name(song):
+    phone = FakeTransport({"/sdcard/Ringtones/tone.mp3/inner.ogg": b"x"})
+    with pytest.raises(adb.AdbError, match="folder"):
+        phone.push(song, "/sdcard/Ringtones")
+    assert phone.files == {"/sdcard/Ringtones/tone.mp3/inner.ogg": b"x"}  # temp file removed
+    path = phone.push(song, "/sdcard/Ringtones", replace=False)
+    assert path == "/sdcard/Ringtones/tone (2).mp3"
 
 
 def test_truncated_upload_is_rejected(song):

@@ -29,10 +29,12 @@ from .adb import (
     SOUND_FOLDERS,
     STORAGE_ROOT,
     AdbDevice,
-    is_in_sound_folder,
+    name_key,
     safe_local_name,
+    split_sound_path,
     unique_remote_name,
     valid_phone_file_name,
+    valid_subfolder,
 )
 from .journal import Journal
 
@@ -58,7 +60,21 @@ class BackupError(RuntimeError):
 @dataclass(frozen=True)
 class SoundRef:
     folder: str  # "Ringtones", "Notifications" or "Alarms"
-    file: str
+    file: str  # file name, after its subfolder if it has one: "a.mp3" or "Games/a.mp3"
+
+    @property
+    def subfolder(self) -> str:
+        return self.file.rpartition("/")[0]
+
+    @property
+    def name(self) -> str:
+        return self.file.rpartition("/")[2]
+
+    @property
+    def directory(self) -> str:
+        """The folder on the phone that holds this sound."""
+        root = SOUND_FOLDERS[self.folder]
+        return f"{root}/{self.subfolder}" if self.subfolder else root
 
     @property
     def remote(self) -> str:
@@ -75,11 +91,20 @@ def ref_for_path(path: str | None) -> SoundRef | None:
         return None
     if path.startswith(STORAGE_ROOT + "/"):
         path = "/sdcard" + path[len(STORAGE_ROOT) :]
-    if not is_in_sound_folder(path):
+    parts = split_sound_path(path)
+    if parts is None:
         return None
-    p = PurePosixPath(path)
-    folder = next(name for name, d in SOUND_FOLDERS.items() if d == str(p.parent))
-    return SoundRef(folder, p.name)
+    root, subfolder, name = parts
+    folder = next(f for f, d in SOUND_FOLDERS.items() if d == root)
+    return SoundRef(folder, f"{subfolder}/{name}" if subfolder else name)
+
+
+def valid_sound_file(file: str) -> bool:
+    """A usable SoundRef.file: a plain file name, optionally inside a valid subfolder."""
+    subfolder, slash, name = file.rpartition("/")
+    if slash and not subfolder:  # "/a.mp3"
+        return False
+    return valid_phone_file_name(name) and valid_subfolder(subfolder)
 
 
 # --------------------------------------------------------------------------- manifest checks
@@ -91,7 +116,7 @@ def _ref(value) -> SoundRef:
     folder, file = value.get("folder"), value.get("file")
     if folder not in SOUND_FOLDERS or not isinstance(file, str):
         raise BackupError("The backup file is damaged (a sound entry isn't valid).")
-    if not valid_phone_file_name(file):
+    if not valid_sound_file(file):
         raise BackupError("The backup file contains a sound with an unusable name.")
     return SoundRef(folder, file)
 
@@ -243,7 +268,7 @@ def create_backup(dev: AdbDevice, dest: Path) -> BackupSummary:
                 for folder, remote_dir in SOUND_FOLDERS.items():
                     for f in dev.list_dir(remote_dir):
                         ref = ref_for_path(f.path)
-                        if ref is None or not valid_phone_file_name(ref.file):
+                        if ref is None or not valid_sound_file(ref.file):
                             continue
                         local = dev.pull(f.path, Path(tmp))
                         size = local.stat().st_size
@@ -311,7 +336,8 @@ def create_backup(dev: AdbDevice, dest: Path) -> BackupSummary:
 @dataclass
 class RestorePlan:
     manifest: Manifest
-    uploads: list[tuple[SoundRef, int, str]]  # (sound in backup, size, name to use on phone)
+    # (sound in backup, size, file name to use on the phone, in the sound's own subfolder)
+    uploads: list[tuple[SoundRef, int, str]]
     already_there: int  # sounds the phone already has (same name and size)
     remote: dict[tuple[str, str], str]  # (folder, file.lower()) -> path on the phone
     defaults: list[tuple[str, str, SoundRef]]  # (key, current title, sound from the backup)
@@ -360,20 +386,31 @@ def plan_restore(dev: AdbDevice, manifest: Manifest) -> RestorePlan:
     already = 0
     for folder, remote_dir in SOUND_FOLDERS.items():
         on_phone = dev.list_dir(remote_dir)
-        taken = {f.name.lower() for f in on_phone}
+        # Folder on the phone -> names in it, both compared the way the phone does (name_key).
+        taken: dict[str, set[str]] = {}
+        for f in on_phone:
+            taken.setdefault(name_key(f.directory), set()).add(name_key(f.name))
         for ref, size in (x for x in manifest.files if x[0].folder == folder):
+            directory = ref.directory
             existing = next(
-                (f for f in on_phone if f.size == size and _same_or_renamed(ref.file, f.name)),
+                (
+                    f
+                    for f in on_phone
+                    if f.size == size
+                    and name_key(f.directory) == name_key(directory)
+                    and _same_or_renamed(ref.name, f.name)
+                ),
                 None,
             )
             if existing is not None:  # restored before (perhaps renamed to "name (2)")
                 remote[(folder, ref.file.lower())] = existing.path
                 already += 1
                 continue
-            name = unique_remote_name(ref.file, taken)  # never replace a different file
-            taken.add(name.lower())
+            names = taken.setdefault(name_key(directory), set())
+            name = unique_remote_name(ref.name, names)  # never replace a different file
+            names.add(name_key(name))
             uploads.append((ref, size, name))
-            remote[(folder, ref.file.lower())] = f"{remote_dir}/{name}"
+            remote[(folder, ref.file.lower())] = f"{directory}/{name}"
 
     needed = sum(size for _ref, size, _name in uploads)
     free = free_bytes(dev)
@@ -488,7 +525,10 @@ def restore(
         for ref, size, name in plan.uploads:
             local = Path(tmp) / safe_local_name(name)
             extract_sound(zf, ref, size, local)
-            dev.push(local, SOUND_FOLDERS[ref.folder], name=name)
+            # The phone also refuses to replace anything; if it finds the name taken after all
+            # (it may compare names differently), the sound gets a free name instead.
+            remote = dev.push(local, ref.directory, name=name, replace=False)
+            plan.remote[(ref.folder, ref.file.lower())] = remote
             local.unlink()
     for key, _old, ref in plan.defaults:
         old = phone_sounds.set_default(dev, key, plan.phone_path(ref), journal)

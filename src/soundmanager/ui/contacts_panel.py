@@ -148,7 +148,8 @@ class ContactsPanel(PhonePanel):
         self.sound_combo.clear()
         self.sound_combo.addItem(DEFAULT_LABEL, None)
         for f in sounds:
-            self.sound_combo.addItem(f.name, f.path)
+            label = f"{f.subfolder}/{f.name}" if f.subfolder else f.name
+            self.sound_combo.addItem(label, f.path)
         if current_sound is not None and (i := self.sound_combo.findData(current_sound)) >= 0:
             self.sound_combo.setCurrentIndex(i)
 
@@ -277,7 +278,7 @@ class ContactsPanel(PhonePanel):
             message(self, "Pick a contact", "Select exactly one contact first.")
             return
         notif = self.main.folder_panel("Notifications")
-        sounds = [f.name for f in notif.files] if notif else []
+        sounds = [f.name for f in notif.all_files] if notif else []
         MessageSoundDialog(self.main, selected[0].name, sounds, self).exec()
 
 

@@ -10,12 +10,27 @@ from soundmanager.journal import Journal
 # --------------------------------------------------------------------------- pure helpers
 
 
-def test_is_in_sound_folder_blocks_traversal_and_subdirs():
+def test_is_in_sound_folder_blocks_traversal():
     assert is_in_sound_folder("/sdcard/Ringtones/a.mp3")
     assert not is_in_sound_folder("/sdcard/Ringtones/../DCIM/a.jpg")
-    assert not is_in_sound_folder("/sdcard/Ringtones/sub/a.mp3")
+    assert not is_in_sound_folder("/sdcard/Ringtones/sub/../../DCIM/a.jpg")
     assert not is_in_sound_folder("/sdcard/DCIM/a.jpg")
     assert not is_in_sound_folder("/sdcard/Ringtones/a\n.mp3")
+    assert not is_in_sound_folder("/sdcard/Ringtones")
+    assert not is_in_sound_folder("/sdcard/Ringtones/")
+    assert not is_in_sound_folder("/sdcard/RingtonesX/a.mp3")
+
+
+def test_is_in_sound_folder_allows_plain_subfolders_only():
+    assert is_in_sound_folder("/sdcard/Ringtones/sub/a.mp3")
+    assert is_in_sound_folder("/sdcard/Notifications/A/B/C/a.mp3")  # 3 levels: the limit
+    assert not is_in_sound_folder("/sdcard/Notifications/A/B/C/D/a.mp3")
+    assert not is_in_sound_folder("/sdcard/Ringtones/.hidden/a.mp3")
+    assert not is_in_sound_folder("/sdcard/Ringtones/./a.mp3")
+    assert not is_in_sound_folder("/sdcard/Ringtones//a.mp3")
+    assert not is_in_sound_folder("/sdcard/Ringtones/sub /a.mp3")
+    assert not is_in_sound_folder("/sdcard/Ringtones/a‮bc/a.mp3")  # disguised name
+    assert not is_in_sound_folder("/sdcard/Ringtones/a\\b/a.mp3")
 
 
 def test_parse_media_rows_keeps_commas_in_titles():

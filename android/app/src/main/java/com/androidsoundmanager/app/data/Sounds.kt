@@ -33,33 +33,61 @@ data class Sound(
     val fileName: String,
     val durationMs: Long,
     val sizeBytes: Long,
+    /** Subfolder inside the sound folder, e.g. "Cartoons" or "Games/Zelda"; "" = top level. */
+    val folder: String = "",
 ) {
     val uri: Uri get() = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
 }
 
 data class CurrentDefault(val title: String, val mediaId: Long?)
 
+/** Sounds may be organized in subfolders this many levels deep (the desktop app's limit too). */
+const val MAX_SUBFOLDER_DEPTH = 3
+
+/**
+ * The subfolder of a file inside [typeFolder], from its folder relative to shared storage
+ * ("Notifications/Cartoons/" -> "Cartoons", "Notifications/" -> ""). Null when the file isn't in
+ * [typeFolder], is in a hidden folder, or is nested deeper than [MAX_SUBFOLDER_DEPTH].
+ */
+fun subfolderOf(relativePath: String, typeFolder: String): String? {
+    val prefix = "$typeFolder/"
+    if (!relativePath.startsWith(prefix, ignoreCase = true)) return null
+    val rest = relativePath.substring(prefix.length)
+    if (rest.isEmpty()) return ""
+    val sub = rest.removeSuffix("/")
+    val parts = sub.split('/')
+    if (parts.size > MAX_SUBFOLDER_DEPTH) return null
+    if (parts.any { it.isBlank() || it.startsWith(".") }) return null
+    return sub
+}
+
 class SoundRepository(private val context: Context) {
 
     private val resolver get() = context.contentResolver
 
-    /** Sounds in one of the three folders, sorted by title. Hidden files (".x") are skipped. */
+    /**
+     * Sounds in one of the three folders and their subfolders: the top level first, then each
+     * subfolder by name, each sorted by title. Hidden files and folders (".x") are skipped.
+     */
     fun list(type: SoundType): List<Sound> {
+        val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        @Suppress("DEPRECATION")
+        val root = Environment.getExternalStorageDirectory().absolutePath
+        @Suppress("DEPRECATION")
+        val location = if (modern) MediaStore.Audio.Media.RELATIVE_PATH else MediaStore.Audio.Media.DATA
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
             MediaStore.Audio.Media.DISPLAY_NAME,
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.SIZE,
+            location,
         )
-        val (selection, args) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            "${MediaStore.Audio.Media.RELATIVE_PATH} = ?" to arrayOf("${type.folder}/")
+        // Folder names here are fixed ("Ringtones" etc.), so they hold no LIKE wildcards.
+        val (selection, args) = if (modern) {
+            "$location LIKE ?" to arrayOf("${type.folder}/%")
         } else {
-            @Suppress("DEPRECATION")
-            val root = Environment.getExternalStorageDirectory().absolutePath
-            @Suppress("DEPRECATION")
-            "${MediaStore.Audio.Media.DATA} LIKE ? AND ${MediaStore.Audio.Media.DATA} NOT LIKE ?" to
-                arrayOf("$root/${type.folder}/%", "$root/${type.folder}/%/%")
+            "$location LIKE ?" to arrayOf("$root/${type.folder}/%")
         }
         val sounds = mutableListOf<Sound>()
         resolver.query(
@@ -70,19 +98,28 @@ class SoundRepository(private val context: Context) {
             val name = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
             val duration = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
             val size = c.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+            val where = c.getColumnIndexOrThrow(location)
             while (c.moveToNext()) {
                 val fileName = c.getString(name) ?: continue
                 if (fileName.startsWith(".")) continue
+                val relative = if (modern) {
+                    c.getString(where) ?: continue
+                } else {
+                    val path = c.getString(where) ?: continue
+                    path.removePrefix("$root/").substringBeforeLast('/', "") + "/"
+                }
+                val folder = subfolderOf(relative, type.folder) ?: continue
                 sounds += Sound(
                     id = c.getLong(id),
                     title = c.getString(title)?.takeIf { it.isNotBlank() } ?: fileName,
                     fileName = fileName,
                     durationMs = c.getLong(duration),
                     sizeBytes = c.getLong(size),
+                    folder = folder,
                 )
             }
         }
-        return sounds.sortedBy { it.title.lowercase() }
+        return sounds.sortedWith(compareBy({ it.folder.lowercase() }, { it.title.lowercase() }))
     }
 
     fun currentDefault(type: SoundType): CurrentDefault {
