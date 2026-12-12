@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.Contacts
@@ -29,24 +31,29 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -98,7 +105,6 @@ private const val IMPORT_ADDING = 2
  * the share is never offered again (which would add the sounds twice). [onShareClosed] is told
  * whether anything was saved (or attempted).
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun App(
     shared: Incoming? = null,
@@ -106,6 +112,9 @@ fun App(
     onShareClosed: (saved: Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val notifier = remember { Notifier(snackbar, scope) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var shareSource by remember { mutableStateOf<EditorSource?>(null) }
     var savedId by remember { mutableStateOf<Long?>(null) } // select a just-saved sound
@@ -116,7 +125,8 @@ fun App(
     // picked up again, so what it was doing is kept to say so afterwards. A shared import that
     // is still being looked at isn't counted: the share itself is offered again.
     var importPhase by rememberSaveable { mutableIntStateOf(IMPORT_NONE) }
-    var message by remember { mutableStateOf<String?>(null) }
+    // An import that ended with problems (skipped files, ...): a list to read, so a dialog.
+    var importReport by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(shared) {
         when (shared) {
@@ -134,149 +144,170 @@ fun App(
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        // Inner screen of the Fold (and tablets): navigation rail on the side.
-        // Cover screen (and phones): navigation bar at the bottom.
-        val wide = maxWidth >= TwoPaneWidth
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = { BrandTitle(showLogo = !wide) },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                    ),
-                )
-            },
-            bottomBar = {
-                if (!wide) {
-                    NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                        destinations.forEachIndexed { i, d ->
-                            NavigationBarItem(
-                                selected = tab == i,
-                                onClick = { tab = i },
-                                icon = { Icon(d.icon, contentDescription = null) },
-                                label = { Text(d.label, maxLines = 1) },
-                            )
+    CompositionLocalProvider(LocalNotifier provides notifier) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            // Inner screen of the Fold (and tablets): navigation rail on the side.
+            // Cover screen (and phones): navigation bar at the bottom.
+            val wide = maxWidth >= TwoPaneWidth
+            Scaffold(
+                snackbarHost = {
+                    SnackbarHost(snackbar) { Snackbar(it, shape = MaterialTheme.shapes.medium) }
+                },
+                bottomBar = {
+                    if (!wide) {
+                        Column {
+                            HorizontalDivider(color = LocalListColors.current.separator)
+                            NavigationBar(containerColor = LocalListColors.current.cell) {
+                                destinations.forEachIndexed { i, d ->
+                                    NavigationBarItem(
+                                        selected = tab == i,
+                                        onClick = { tab = i },
+                                        icon = { Icon(d.icon, contentDescription = null) },
+                                        label = { Text(d.label, maxLines = 1) },
+                                        colors = navBarColors(),
+                                    )
+                                }
+                            }
                         }
                     }
-                }
-            },
-        ) { padding ->
-            Row(Modifier.padding(padding).fillMaxSize()) {
-                if (wide) {
-                    NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        header = {
-                            BakeryLogo(48.dp, Modifier.padding(top = 4.dp, bottom = 12.dp))
-                        },
-                    ) {
-                        Spacer(Modifier.height(8.dp))
-                        destinations.forEachIndexed { i, d ->
-                            NavigationRailItem(
-                                selected = tab == i,
-                                onClick = { tab = i },
-                                icon = { Icon(d.icon, contentDescription = null) },
-                                label = { Text(d.label, maxLines = 1) },
-                            )
+                },
+            ) { padding ->
+                Row(Modifier.padding(padding).fillMaxSize()) {
+                    if (wide) {
+                        NavigationRail(
+                            containerColor = MaterialTheme.colorScheme.background,
+                            // The cake stays here (and on the launcher icon) only.
+                            header = {
+                                BakeryLogo(40.dp, Modifier.padding(top = 8.dp, bottom = 12.dp))
+                            },
+                        ) {
+                            Spacer(Modifier.height(8.dp))
+                            destinations.forEachIndexed { i, d ->
+                                NavigationRailItem(
+                                    selected = tab == i,
+                                    onClick = { tab = i },
+                                    icon = { Icon(d.icon, contentDescription = null) },
+                                    label = { Text(d.label, maxLines = 1) },
+                                    colors = navRailColors(),
+                                )
+                            }
                         }
                     }
-                }
-                Box(Modifier.weight(1f).fillMaxSize()) {
-                    when (tab) {
-                        in soundTabs.indices -> AudioGate {
-                            SoundsScreen(
-                                soundTabs[tab],
-                                selectOnLoad = savedId,
-                                onSelectedOnLoad = { savedId = null },
-                                openOnLoad = openFolder,
-                                onOpenedOnLoad = { openFolder = null },
-                                onImport = { request ->
-                                    importFromShare = false
-                                    importRequest = request
-                                    importPhase = IMPORT_LOOKING
-                                },
-                            )
-                        }
-                        else -> PermissionGate(Manifest.permission.WRITE_CONTACTS, CONTACTS_REASON) {
-                            AudioGate { ContactsScreen() }
+                    Box(Modifier.weight(1f).fillMaxSize()) {
+                        val title = destinations[tab].label
+                        when (tab) {
+                            in soundTabs.indices -> AudioGate(title) {
+                                SoundsScreen(
+                                    soundTabs[tab],
+                                    title = title,
+                                    selectOnLoad = savedId,
+                                    onSelectedOnLoad = { savedId = null },
+                                    openOnLoad = openFolder,
+                                    onOpenedOnLoad = { openFolder = null },
+                                    onImport = { request ->
+                                        importFromShare = false
+                                        importRequest = request
+                                        importPhase = IMPORT_LOOKING
+                                    },
+                                )
+                            }
+                            else -> PermissionGate(Manifest.permission.WRITE_CONTACTS, CONTACTS_REASON, title) {
+                                AudioGate(title) { ContactsScreen() }
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    val src = shareSource
-    if (src != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        SoundEditor(
-            source = src,
-            initialType = soundTabs.getOrElse(tab) { SoundType.RINGTONE },
-            onDismiss = {
-                shareSource = null
-                onShareClosed(false)
-            },
-            onSaved = { type, id, title, madeDefault ->
-                shareSource = null
-                tab = soundTabs.indexOf(type)
-                savedId = id
-                message = savedMessage(type, title, madeDefault)
-                onShareClosed(true)
-            },
-        )
-    }
-    val request = importRequest
-    if (request != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        BulkImportFlow(
-            request = request,
-            initialType = soundTabs.getOrElse(tab) { SoundType.RINGTONE },
-            onAdding = {
-                importPhase = IMPORT_ADDING
-                if (importFromShare) onShareTaken()
-            },
-        ) { done ->
-            importRequest = null
-            importPhase = IMPORT_NONE
-            if (done != null) {
-                tab = soundTabs.indexOf(done.type)
-                if (done.added > 0) openFolder = done.folder
-                message = done.message
-            }
-            if (importFromShare) {
-                importFromShare = false
-                // Cancelled before adding: straight back to the app the files came from.
-                onShareClosed(done != null)
+        val src = shareSource
+        if (src != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            SoundEditor(
+                source = src,
+                initialType = soundTabs.getOrElse(tab) { SoundType.RINGTONE },
+                onDismiss = {
+                    shareSource = null
+                    onShareClosed(false)
+                },
+                onSaved = { type, id, title, madeDefault ->
+                    shareSource = null
+                    tab = soundTabs.indexOf(type)
+                    savedId = id
+                    notifier.show(savedMessage(type, title, madeDefault), lasting = madeDefault == false)
+                    onShareClosed(true)
+                },
+            )
+        }
+        val request = importRequest
+        if (request != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            BulkImportFlow(
+                request = request,
+                initialType = soundTabs.getOrElse(tab) { SoundType.RINGTONE },
+                onAdding = {
+                    importPhase = IMPORT_ADDING
+                    if (importFromShare) onShareTaken()
+                },
+            ) { done ->
+                importRequest = null
+                importPhase = IMPORT_NONE
+                if (done != null) {
+                    tab = soundTabs.indexOf(done.type)
+                    if (done.added > 0) openFolder = done.folder
+                    if (done.problems) importReport = done.message else notifier.show(done.message)
+                }
+                if (importFromShare) {
+                    importFromShare = false
+                    // Cancelled before adding: straight back to the app the files came from.
+                    onShareClosed(done != null)
+                }
             }
         }
-    }
-    // Back after the activity was recreated mid-import: the import itself is gone.
-    if (request == null && importPhase != IMPORT_NONE) {
-        val dismiss = { importPhase = IMPORT_NONE }
-        AlertDialog(
-            onDismissRequest = dismiss,
-            confirmButton = { TextButton(onClick = dismiss) { Text("OK") } },
-            text = {
-                Text(
+        // Back after the activity was recreated mid-import: the import itself is gone.
+        if (request == null && importPhase != IMPORT_NONE) {
+            LaunchedEffect(Unit) {
+                notifier.show(
                     if (importPhase == IMPORT_ADDING) {
                         "Adding sounds was interrupted. Sounds already added were kept."
                     } else {
                         "Adding sounds was interrupted before anything was added. Choose them again to add them."
                     },
+                    lasting = true,
                 )
-            },
-        )
-    }
-    message?.let {
-        AlertDialog(
-            onDismissRequest = { message = null },
-            confirmButton = { TextButton(onClick = { message = null }) { Text("OK") } },
-            text = { Text(it) },
-        )
+                importPhase = IMPORT_NONE
+            }
+        }
+        importReport?.let {
+            AlertDialog(
+                onDismissRequest = { importReport = null },
+                confirmButton = { TextButton(onClick = { importReport = null }) { Text("OK") } },
+                title = { Text("Adding sounds") },
+                text = { Text(it, Modifier.verticalScroll(rememberScrollState())) },
+            )
+        }
     }
 }
 
 @Composable
-private fun AudioGate(content: @Composable () -> Unit) =
-    PermissionGate(audioPermission, AUDIO_REASON, content)
+private fun navBarColors() = NavigationBarItemDefaults.colors(
+    selectedIconColor = MaterialTheme.colorScheme.primary,
+    selectedTextColor = MaterialTheme.colorScheme.primary,
+    indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+)
+
+@Composable
+private fun navRailColors() = NavigationRailItemDefaults.colors(
+    selectedIconColor = MaterialTheme.colorScheme.primary,
+    selectedTextColor = MaterialTheme.colorScheme.primary,
+    indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+)
+
+@Composable
+private fun AudioGate(title: String, content: @Composable () -> Unit) =
+    PermissionGate(audioPermission, AUDIO_REASON, title, content)
 
 private const val AUDIO_REASON =
     "To list the sounds in your Ringtones, Notifications and Alarms folders, Sound Manager needs " +
@@ -286,12 +317,13 @@ private const val CONTACTS_REASON =
         "reads names and ringtones (never phone numbers) and never sends anything off the phone."
 
 /**
- * Shows [content] once [permission] is granted; otherwise explains why and asks. Once Android
- * stops asking ("Don't ask again", or denied twice), the button opens the app's settings page
- * instead, and the permission is checked again on returning.
+ * Shows [content] once [permission] is granted; otherwise explains why (under the screen's
+ * [title]) and asks. Once Android stops asking ("Don't ask again", or denied twice), the
+ * button opens the app's settings page instead, and the permission is checked again on
+ * returning.
  */
 @Composable
-fun PermissionGate(permission: String, reason: String, content: @Composable () -> Unit) {
+fun PermissionGate(permission: String, reason: String, title: String, content: @Composable () -> Unit) {
     val context = LocalContext.current
     var ok by remember(permission) { mutableStateOf(granted(context, permission)) }
     var blocked by rememberSaveable(permission) { mutableStateOf(false) }
@@ -319,29 +351,37 @@ fun PermissionGate(permission: String, reason: String, content: @Composable () -
     if (ok) {
         content()
     } else {
-        Column(
-            Modifier.fillMaxSize().padding(32.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterVertically),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            BakeryLogo(96.dp)
-            Text(
-                reason,
-                style = MaterialTheme.typography.bodyLarge,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.widthIn(max = 420.dp),
-            )
-            if (blocked) {
+        Column(Modifier.fillMaxSize()) {
+            ScreenHeader(title)
+            Column(
+                Modifier.fillMaxSize().padding(32.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 Text(
-                    "Android won't ask again. In Settings, open Permissions and allow it there.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    reason,
+                    style = MaterialTheme.typography.bodyLarge,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.widthIn(max = 420.dp),
                 )
-                Button(onClick = { openAppSettings(context) }) { Text("Open settings") }
-            } else {
-                Button(onClick = { launcher.launch(request) }) { Text("Allow access") }
+                if (blocked) {
+                    Text(
+                        "Android won't ask again. In Settings, open Permissions and allow it there.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.widthIn(max = 420.dp),
+                    )
+                    Button(
+                        onClick = { openAppSettings(context) },
+                        shape = MaterialTheme.shapes.medium,
+                    ) { Text("Open settings") }
+                } else {
+                    Button(
+                        onClick = { launcher.launch(request) },
+                        shape = MaterialTheme.shapes.medium,
+                    ) { Text("Allow access") }
+                }
             }
         }
     }

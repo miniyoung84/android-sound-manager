@@ -180,7 +180,7 @@ Roughly in build order. Check items off as they land.
 - [x] Delete a sound to the phone's trash (recoverable for 30 days)
 - [x] Share an audio or video file from any app (Files, Gallery, Downloads…) straight into the editor
 - [x] Add several sounds at once: several files, a whole folder or a zip (keeps their folders,
-  up to 3 levels), from the Add sound menu, Share, or drag and drop in split screen
+  up to 3 levels), from the Add (+) menu, Share, or drag and drop in split screen
 - ~~App sounds on the phone itself~~ Not possible: Android only shows other apps' notification
   categories over USB (the desktop's App sounds tab), never to another app
 - [ ] Local socket server so the desktop can drive it via `adb forward`

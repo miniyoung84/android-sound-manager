@@ -6,9 +6,6 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RequiresApi
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,20 +20,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Remove
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.RangeSliderState
 import androidx.compose.material3.SegmentedButton
@@ -48,6 +39,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -59,16 +51,11 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -235,7 +222,7 @@ fun SoundEditor(
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
     ) {
         BackHandler(onBack = close)
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize()) {
                 TopAppBar(
                     navigationIcon = {
@@ -248,11 +235,12 @@ fun SoundEditor(
                         Button(
                             onClick = save,
                             enabled = a != null && !saving && edit.lengthMs >= MIN_SELECTION_MS,
+                            shape = MaterialTheme.shapes.medium,
                             modifier = Modifier.padding(end = 12.dp),
                         ) { Text("Save") }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
+                        containerColor = MaterialTheme.colorScheme.background,
                     ),
                 )
                 if (saving) {
@@ -299,8 +287,11 @@ fun SoundEditor(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
-                            BakeryLogo(96.dp)
-                            Text("Reading the sound…", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Reading the sound…",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                             LinearProgressIndicator(
                                 progress = { loadProgress },
                                 modifier = Modifier.fillMaxWidth(),
@@ -376,146 +367,163 @@ private fun EditorBody(
         onRange(start, end)
     }
     val maxFade = minOf(MAX_FADE_MS, edit.lengthMs.toFloat())
+    val wave = remember(analysis) { WaveData(analysis.bars(WAVE_BARS), duration) }
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
 
     Column(
         Modifier
             .widthIn(max = 720.dp)
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(top = 8.dp, bottom = 32.dp),
     ) {
-        OutlinedTextField(
+        TextField(
             value = title,
             onValueChange = { onTitle(it.take(80)) },
             label = { Text("Name") },
             singleLine = true,
             enabled = enabled,
-            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.medium,
+            colors = filledFieldColors(),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = GroupInset),
         )
         if (!source.isCopy) {
             Text(
                 "From: ${source.title}",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = secondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = GroupInset + 16.dp, end = GroupInset, top = 6.dp),
             )
         }
 
-        Section("Trim") {
-            Waveform(analysis, edit.startMs, edit.endMs, player.positionMs) { tappedMs ->
-                // Tap moves whichever edge is closer.
-                if (abs(tappedMs - edit.startMs) <= abs(tappedMs - edit.endMs)) {
-                    setRange(tappedMs, edit.endMs)
-                } else {
-                    setRange(edit.startMs, tappedMs)
-                }
+        // The waveform sits full width, on its own: the one showpiece.
+        SectionLabel("Trim")
+        Waveform(
+            wave, edit.startMs, edit.endMs, player.positionMs,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = GroupInset)
+                .height(120.dp),
+        ) { tappedMs ->
+            // Tap moves whichever edge is closer.
+            if (abs(tappedMs - edit.startMs) <= abs(tappedMs - edit.endMs)) {
+                setRange(tappedMs, edit.endMs)
+            } else {
+                setRange(edit.startMs, tappedMs)
             }
-            val rangeState = remember(duration) {
-                RangeSliderState(edit.startMs.toFloat(), edit.endMs.toFloat(), 0, 0f..duration.toFloat())
-            }
-            SideEffect {
-                rangeState.startValue = edit.startMs.toFloat()
-                rangeState.endValue = edit.endMs.toFloat()
-            }
-            RangeSlider(
-                rangeState,
-                { r -> setRange(r.start.roundToLong(), r.endInclusive.roundToLong()) },
-                enabled = enabled,
-            )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        }
+        val rangeState = remember(duration) {
+            RangeSliderState(edit.startMs.toFloat(), edit.endMs.toFloat(), 0, 0f..duration.toFloat())
+        }
+        SideEffect {
+            rangeState.startValue = edit.startMs.toFloat()
+            rangeState.endValue = edit.endMs.toFloat()
+        }
+        RangeSlider(
+            rangeState,
+            { r -> setRange(r.start.roundToLong(), r.endInclusive.roundToLong()) },
+            enabled = enabled,
+            modifier = Modifier.padding(horizontal = GroupInset),
+        )
+        Group {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
                 Nudger("Start", edit.startMs, enabled) { setRange(edit.startMs + it, edit.endMs) }
                 Nudger("End", edit.endMs, enabled) { setRange(edit.startMs, edit.endMs + it) }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                FilledTonalButton(onClick = onPreview, enabled = enabled) {
-                    Icon(
-                        if (player.active) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                        contentDescription = null,
+            GroupDivider()
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                PlayButton(player.active, onClick = onPreview, enabled = enabled)
+                Column {
+                    Text("Preview", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Length ${formatPrecise(edit.lengthMs)} of ${formatPrecise(duration)}",
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = secondary,
                     )
-                    Text(if (player.active) "  Stop" else "  Preview")
                 }
-                Text(
-                    "   Length ${formatPrecise(edit.lengthMs)} of ${formatPrecise(duration)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
 
-        Section("Fades") {
+        SectionLabel("Fades")
+        Group {
             LabeledSlider(
                 "Fade in", "${"%.1f".format(edit.fadeInMs / 1000f)} s",
                 edit.fadeInMs.toFloat().coerceAtMost(maxFade), 0f..maxFade, enabled,
             ) { onFadeIn((it / 100f).roundToLong() * 100) }
+            GroupDivider()
             LabeledSlider(
                 "Fade out", "${"%.1f".format(edit.fadeOutMs / 1000f)} s",
                 edit.fadeOutMs.toFloat().coerceAtMost(maxFade), 0f..maxFade, enabled,
             ) { onFadeOut((it / 100f).roundToLong() * 100) }
         }
 
-        Section("Volume") {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Normalize", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "As loud as it can be without distorting",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(checked = edit.normalize, onCheckedChange = onNormalize, enabled = enabled)
-            }
+        SectionLabel("Volume")
+        Group {
+            SwitchRow(
+                "Normalize", "As loud as it can be without distorting",
+                edit.normalize, onNormalize, enabled,
+            )
+            GroupDivider()
             LabeledSlider(
                 "Volume", "%+.0f dB".format(edit.gainDb), edit.gainDb, -12f..12f,
                 enabled && !edit.normalize,
             ) { onGain(it.roundToInt().toFloat()) } // whole decibels
         }
 
-        Section("Save to") {
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        SectionLabel("Save to")
+        Group {
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(12.dp)) {
                 SoundType.entries.forEachIndexed { i, t ->
                     SegmentedButton(
                         selected = type == t,
                         onClick = { onType(t) },
-                        shape = SegmentedButtonDefaults.itemShape(i, SoundType.entries.size),
+                        shape = SegmentedButtonDefaults.itemShape(i, SoundType.entries.size, MaterialTheme.shapes.small),
                         enabled = enabled,
                         label = { Text(t.folder, maxLines = 1) },
                     )
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Also make it my ${type.label}", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "You'll be asked to confirm when you save",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(checked = alsoSetDefault, onCheckedChange = onAlsoSetDefault, enabled = enabled)
-            }
+            GroupDivider()
+            SwitchRow(
+                "Also make it my ${type.label}", "You'll be asked to confirm when you save",
+                alsoSetDefault, onAlsoSetDefault, enabled,
+            )
+        }
+        SectionFooter("Saved as a new file. The original isn't changed.")
+    }
+}
+
+/** A setting with a switch on the trailing edge, inside a group. */
+@Composable
+private fun SwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit,
+    enabled: Boolean,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(
-                "Saved as a new file. The original isn't changed.",
+                subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-    }
-}
-
-@Composable
-private fun Section(title: String, content: @Composable () -> Unit) {
-    Card(
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-            content()
-        }
+        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
     }
 }
 
@@ -529,10 +537,14 @@ private fun LabeledSlider(
     enabled: Boolean,
     onChange: (Float) -> Unit,
 ) {
-    Column {
+    Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = MaterialTheme.typography.bodyLarge)
-            Text(valueText, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                valueText,
+                style = MaterialTheme.typography.bodyMedium.tabular(),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         val state = remember(range) { SliderState(value, 0, range) }
         SideEffect { state.value = value }
@@ -549,60 +561,10 @@ private fun Nudger(label: String, valueMs: Long, enabled: Boolean, onNudge: (Lon
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(formatPrecise(valueMs), style = MaterialTheme.typography.titleMedium)
+            Text(formatPrecise(valueMs), style = MaterialTheme.typography.titleMedium.tabular())
         }
         IconButton(onClick = { onNudge(NUDGE_MS) }, enabled = enabled) {
             Icon(Icons.Rounded.Add, contentDescription = "$label later")
-        }
-    }
-}
-
-@Composable
-private fun Waveform(
-    analysis: Analysis,
-    startMs: Long,
-    endMs: Long,
-    playheadMs: Long?,
-    onTap: (Long) -> Unit,
-) {
-    val bars = remember(analysis) { analysis.bars(WAVE_BARS) }
-    val tap by rememberUpdatedState(onTap)
-    val scale = remember(bars) { 1f / maxOf(bars.maxOrNull() ?: 0f, 0.05f) }
-    val accent = MaterialTheme.colorScheme.primary
-    val dim = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
-    val band = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-    val playColor = MaterialTheme.colorScheme.tertiary
-    val duration = analysis.durationMs.coerceAtLeast(1)
-    Canvas(
-        Modifier
-            .fillMaxWidth()
-            .height(120.dp)
-            .clip(MaterialTheme.shapes.medium)
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-            .pointerInput(duration) {
-                detectTapGestures { pos -> tap((pos.x / size.width * duration).roundToLong()) }
-            },
-    ) {
-        val w = size.width
-        val h = size.height
-        val x0 = startMs.toFloat() / duration * w
-        val x1 = endMs.toFloat() / duration * w
-        drawRect(band, topLeft = Offset(x0, 0f), size = Size(x1 - x0, h))
-        val barWidth = w / bars.size
-        bars.forEachIndexed { i, peak ->
-            val x = i * barWidth + barWidth / 2
-            val half = maxOf(1f, peak * scale * (h / 2 - 6f))
-            drawLine(
-                if (x in x0..x1) accent else dim,
-                Offset(x, h / 2 - half),
-                Offset(x, h / 2 + half),
-                strokeWidth = maxOf(1f, barWidth * 0.6f),
-            )
-        }
-        for (x in listOf(x0, x1)) drawLine(accent, Offset(x, 0f), Offset(x, h), strokeWidth = 3f)
-        playheadMs?.let {
-            val x = it.toFloat() / duration * w
-            drawLine(playColor, Offset(x, 0f), Offset(x, h), strokeWidth = 3f)
         }
     }
 }

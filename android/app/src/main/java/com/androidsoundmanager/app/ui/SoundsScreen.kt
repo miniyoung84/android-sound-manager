@@ -19,18 +19,18 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.AudioFile
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -38,22 +38,16 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -72,11 +66,15 @@ import androidx.compose.ui.draganddrop.DragAndDropEvent
 import androidx.compose.ui.draganddrop.DragAndDropTarget
 import androidx.compose.ui.draganddrop.mimeTypes
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.androidsoundmanager.app.data.AudioEngine
 import com.androidsoundmanager.app.data.CurrentDefault
 import com.androidsoundmanager.app.data.ImportSource
 import com.androidsoundmanager.app.data.MAX_IMPORT_SOUNDS
@@ -88,8 +86,11 @@ import com.androidsoundmanager.app.data.acceptsDropMime
 import com.androidsoundmanager.app.data.acceptsIncomingUris
 import com.androidsoundmanager.app.data.folderAndParents
 import com.androidsoundmanager.app.data.isZipFile
+import com.androidsoundmanager.app.data.runCatchingCancellable
+import com.androidsoundmanager.app.data.soundsCount
 import com.androidsoundmanager.app.data.treeRows
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -101,6 +102,7 @@ private val canSave = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 private val canTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
 /**
+ * [title]: the screen's large title (the section, e.g. "Ringtones").
  * [selectOnLoad]: a sound saved from elsewhere (a share) to open once the list has loaded.
  * [openOnLoad]: a folder that just received sounds, opened once the list has reloaded.
  * [onImport]: start adding several sounds (picked here, or dropped on the list).
@@ -108,6 +110,7 @@ private val canTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 @Composable
 fun SoundsScreen(
     type: SoundType,
+    title: String,
     selectOnLoad: Long? = null,
     onSelectedOnLoad: () -> Unit = {},
     openOnLoad: String? = null,
@@ -118,18 +121,19 @@ fun SoundsScreen(
     val repo = remember { SoundRepository(context.applicationContext) }
     val player = rememberPreviewPlayer()
     val scope = rememberCoroutineScope()
-    var addMenu by remember { mutableStateOf(false) }
+    val notifier = LocalNotifier.current
+    val waves = remember { WaveCache() }
     var dropHover by remember { mutableStateOf(false) }
     var pendingOpen by remember { mutableStateOf<String?>(null) }
     // Access to a dropped file being edited; given back when the editor closes.
     var editorPermissions by remember { mutableStateOf<DragAndDropPermissions?>(null) }
 
     var sounds by remember(type) { mutableStateOf<List<Sound>>(emptyList()) }
+    var loaded by remember(type) { mutableStateOf(false) }
     var current by remember(type) { mutableStateOf<CurrentDefault?>(null) }
     var selected by remember(type) { mutableStateOf<Sound?>(null) }
     var canChange by remember { mutableStateOf(repo.canChangeDefaults()) }
     var reload by remember { mutableIntStateOf(0) }
-    var message by remember { mutableStateOf<String?>(null) }
     var editor by remember { mutableStateOf<EditorSource?>(null) }
     var selectId by remember { mutableStateOf<Long?>(null) } // select a just-saved sound
     // Subfolders start closed so a big collection stays easy to scan; kept while browsing.
@@ -209,7 +213,7 @@ fun SoundsScreen(
                 }
                 else -> {
                     runCatching { permissions?.release() }
-                    message = "Only sound files and zip files can be dropped here."
+                    notifier.show("Only sound files and zip files can be dropped here.", lasting = true)
                 }
             }
         }
@@ -263,6 +267,7 @@ fun SoundsScreen(
     LaunchedEffect(type, reload) {
         val (list, def) = withContext(Dispatchers.IO) { repo.list(type) to repo.currentDefault(type) }
         sounds = list
+        loaded = true
         current = def
         val wanted = selectId ?: selected?.id
         selected = wanted?.let { id -> list.firstOrNull { it.id == id } }
@@ -285,9 +290,9 @@ fun SoundsScreen(
     val setDefault: (Sound) -> Unit = { sound ->
         scope.launch {
             val result = withContext(Dispatchers.IO) { runCatching { repo.setDefault(type, sound) } }
-            message = result.fold(
-                onSuccess = { "“${sound.title}” is now your ${type.label}." },
-                onFailure = { "Couldn't change the ${type.label}: ${it.message}" },
+            result.fold(
+                onSuccess = { notifier.show("“${sound.title}” is now your ${type.label}.") },
+                onFailure = { notifier.show("Couldn't change the ${type.label}: ${it.message}", lasting = true) },
             )
             reload++
         }
@@ -296,6 +301,27 @@ fun SoundsScreen(
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val twoPane = maxWidth >= TwoPaneWidth
+        val header = @Composable {
+            ScreenHeader(title, subtitle = if (loaded) soundsCount(sounds.size) else null) {
+                if (canSave) {
+                    AddMenu(
+                        onOpen = { player.stop() },
+                        onOne = addOne,
+                        onSeveral = { pickSeveral.launch(arrayOf("audio/*")) },
+                        onFolder = { pickFolder.launch(null) },
+                        onZip = {
+                            pickZip.launch(
+                                arrayOf(
+                                    "application/zip",
+                                    "application/x-zip-compressed",
+                                    "application/octet-stream",
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
+        }
         val list = @Composable { modifier: Modifier ->
             val droppable = if (canSave) {
                 modifier.dragAndDropTarget(
@@ -307,7 +333,7 @@ fun SoundsScreen(
             }
             Box(droppable) {
                 SoundList(
-                    type, sounds, current, selected?.id, player, openFolders,
+                    type, sounds, loaded, current, selected?.id, player, openFolders,
                     onToggleFolder = { f ->
                         openFolders = if (f in openFolders) openFolders - f else openFolders + f
                     },
@@ -320,62 +346,10 @@ fun SoundsScreen(
                         Modifier
                             .matchParentSize()
                             .padding(8.dp)
-                            .border(3.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.large),
+                            .border(2.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.medium),
                         contentAlignment = Alignment.Center,
                     ) {
                         Pill("Drop to add sounds")
-                    }
-                }
-                if (canSave) {
-                    Box(Modifier.align(Alignment.BottomEnd).padding(20.dp)) {
-                        ExtendedFloatingActionButton(
-                            onClick = {
-                                player.stop()
-                                addMenu = true
-                            },
-                            icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
-                            text = { Text("Add sound") },
-                        )
-                        DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
-                            DropdownMenuItem(
-                                text = { Text("One sound (open in editor)") },
-                                leadingIcon = { Icon(Icons.Rounded.AudioFile, contentDescription = null) },
-                                onClick = {
-                                    addMenu = false
-                                    addOne()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Several sounds") },
-                                leadingIcon = { Icon(Icons.Rounded.LibraryMusic, contentDescription = null) },
-                                onClick = {
-                                    addMenu = false
-                                    pickSeveral.launch(arrayOf("audio/*"))
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("A folder") },
-                                leadingIcon = { Icon(Icons.Rounded.Folder, contentDescription = null) },
-                                onClick = {
-                                    addMenu = false
-                                    pickFolder.launch(null)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("A zip file") },
-                                leadingIcon = { Icon(Icons.Rounded.FolderZip, contentDescription = null) },
-                                onClick = {
-                                    addMenu = false
-                                    pickZip.launch(
-                                        arrayOf(
-                                            "application/zip",
-                                            "application/x-zip-compressed",
-                                            "application/octet-stream",
-                                        ),
-                                    )
-                                },
-                            )
-                        }
                     }
                 }
             }
@@ -383,8 +357,8 @@ fun SoundsScreen(
         val detail = @Composable { sound: Sound, onBack: (() -> Unit)? ->
             SoundDetail(
                 sound, type, isDefault = current?.mediaId == sound.id, canChange = canChange,
-                player = player, onBack = onBack, onSetDefault = setDefault,
-                onGrantAccess = grantAccess,
+                player = player, waves = waves, backLabel = title, onBack = onBack,
+                onSetDefault = setDefault, onGrantAccess = grantAccess,
                 onEdit = if (canSave) {
                     {
                         player.stop()
@@ -398,7 +372,7 @@ fun SoundsScreen(
                         player.stop()
                         runCatching { repo.trashRequest(sound) }
                             .onSuccess { trash.launch(IntentSenderRequest.Builder(it).build()) }
-                            .onFailure { message = "Couldn't delete it: ${it.message}" }
+                            .onFailure { notifier.show("Couldn't delete it: ${it.message}", lasting = true) }
                     }
                 } else {
                     null
@@ -406,17 +380,26 @@ fun SoundsScreen(
             )
         }
         if (twoPane) {
-            Row(Modifier.fillMaxSize()) {
-                list(Modifier.weight(1f))
-                Box(Modifier.weight(1f).fillMaxSize().padding(end = 16.dp, bottom = 16.dp)) {
-                    selected?.let { detail(it, null) }
-                        ?: EmptyState("Pick a sound to preview it or make it your ${type.label}.")
+            Column(Modifier.fillMaxSize()) {
+                header()
+                Row(Modifier.weight(1f).fillMaxWidth()) {
+                    list(Modifier.weight(1f))
+                    Box(Modifier.weight(1f).fillMaxSize()) {
+                        selected?.let { detail(it, null) }
+                            ?: EmptyState(
+                                "Pick a sound to preview it or make it your ${type.label}.",
+                                icon = Icons.Rounded.GraphicEq,
+                            )
+                    }
                 }
             }
         } else {
             val sel = selected
             if (sel == null) {
-                list(Modifier.fillMaxSize())
+                Column(Modifier.fillMaxSize()) {
+                    header()
+                    list(Modifier.weight(1f).fillMaxWidth())
+                }
             } else {
                 BackHandler { selected = null }
                 detail(sel) { selected = null }
@@ -440,25 +423,65 @@ fun SoundsScreen(
                     editorPermissions = null
                     if (savedType == type) selectId = id
                     reload++
-                    message = savedMessage(savedType, title, madeDefault)
+                    notifier.show(savedMessage(savedType, title, madeDefault), lasting = madeDefault == false)
                 },
             )
         }
     }
+}
 
-    message?.let {
-        AlertDialog(
-            onDismissRequest = { message = null },
-            confirmButton = { TextButton(onClick = { message = null }) { Text("OK") } },
-            text = { Text(it) },
-        )
+/** The Add action on the trailing edge of the title, with what to add in a menu. */
+@Composable
+private fun AddMenu(
+    onOpen: () -> Unit,
+    onOne: () -> Unit,
+    onSeveral: () -> Unit,
+    onFolder: () -> Unit,
+    onZip: () -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(
+            onClick = {
+                onOpen()
+                open = true
+            },
+        ) {
+            Icon(Icons.Rounded.Add, contentDescription = "Add sounds")
+        }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            shape = MaterialTheme.shapes.medium,
+        ) {
+            val item = @Composable { text: String, icon: ImageVector, action: () -> Unit ->
+                DropdownMenuItem(
+                    text = { Text(text) },
+                    leadingIcon = { Icon(icon, contentDescription = null) },
+                    onClick = {
+                        open = false
+                        action()
+                    },
+                )
+            }
+            item("One sound (open in editor)", Icons.Rounded.AudioFile, onOne)
+            item("Several sounds", Icons.Rounded.LibraryMusic, onSeveral)
+            item("A folder", Icons.Rounded.Folder, onFolder)
+            item("A zip file", Icons.Rounded.FolderZip, onZip)
+        }
     }
 }
 
+/**
+ * The sounds as one inset group: folders are plain rows that open and close, nested folders
+ * push in only their symbol and name, and the current default says "Current" in the accent.
+ * Above it, what's set right now (it may be a sound that isn't in the list).
+ */
 @Composable
 private fun SoundList(
     type: SoundType,
     sounds: List<Sound>,
+    loaded: Boolean,
     current: CurrentDefault?,
     selectedId: Long?,
     player: PreviewPlayer,
@@ -468,141 +491,114 @@ private fun SoundList(
     onSelect: (Sound) -> Unit,
 ) {
     val currentSound = current?.mediaId?.let { id -> sounds.firstOrNull { it.id == id } }
+    val cell = LocalListColors.current.cell
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     // Folders nest like on the phone's storage; each opens and closes on its own.
     val rows = treeRows(sounds, openFolders, { it.folder }) { it.id == current?.mediaId }
-    LazyColumn(
-        modifier,
-        contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+    LazyColumn(modifier, contentPadding = PaddingValues(bottom = 24.dp)) {
         if (current != null) {
-            item(key = "current") { CurrentCard(type, current, currentSound, player) }
-        }
-        if (sounds.isEmpty()) {
-            item(key = "empty") {
-                EmptyState(
-                    "No sounds in this folder yet. Tap Add sound, or send some from the " +
-                        "desktop app.",
-                    Modifier.padding(top = 24.dp),
+            item(key = "current-label") { SectionLabel("Your ${type.label}") }
+            item(key = "current") {
+                ListRow(
+                    title = current.title,
+                    subtitle = currentSound?.let { formatDuration(it.durationMs) },
+                    tabularSubtitle = true,
+                    onClick = currentSound?.let { s -> { onSelect(s) } },
+                    leading = currentSound?.let { s ->
+                        { PlayButton(player.playing == s.uri, onClick = { player.toggle(s.uri) }) }
+                    },
+                    modifier = Modifier.groupItem(first = true, last = true, cell = cell),
                 )
             }
         }
-        for (row in rows) {
-            val indent = Modifier.padding(start = FolderIndent * row.depth)
+        if (loaded && sounds.isEmpty()) {
+            item(key = "empty") {
+                EmptyState(
+                    if (canSave) {
+                        "No sounds in this folder yet. Tap + above to add some, or send them " +
+                            "from the desktop app."
+                    } else {
+                        "No sounds in this folder yet. Send some from the desktop app."
+                    },
+                    Modifier.padding(top = 24.dp),
+                    icon = Icons.Rounded.LibraryMusic,
+                )
+            }
+        } else if (rows.isNotEmpty()) {
+            item(key = "all-label") { SectionLabel(if (current != null) "All sounds" else "Sounds") }
+        }
+        rows.forEachIndexed { i, row ->
+            val first = i == 0
+            val last = i == rows.lastIndex
+            val indent = FolderIndent * row.depth
             when (row) {
                 is TreeRow.Folder -> item(key = "folder:${row.path}") {
-                    FolderHeader(
-                        name = row.name,
-                        count = row.count,
-                        open = row.open,
-                        hasCurrent = row.marked,
-                        modifier = indent,
+                    ListRow(
+                        title = row.name,
+                        subtitle = soundsCount(row.count),
+                        tabularSubtitle = true,
                         onClick = { onToggleFolder(row.path) },
+                        indent = indent,
+                        divider = !first,
+                        leading = {
+                            Icon(
+                                if (row.open) Icons.Rounded.FolderOpen else Icons.Rounded.Folder,
+                                contentDescription = null,
+                                tint = secondary,
+                            )
+                        },
+                        trailing = {
+                            // A closed folder says it holds the current sound.
+                            if (row.marked && !row.open) CurrentLabel()
+                            Icon(
+                                if (row.open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (row.open) "Hide sounds" else "Show sounds",
+                                tint = secondary,
+                            )
+                        },
+                        modifier = Modifier.groupItem(first, last, cell),
                     )
                 }
                 is TreeRow.Item -> item(key = row.item.id) {
                     val s = row.item
-                    Box(indent) {
-                        RowCard(
-                            selected = s.id == selectedId,
-                            onClick = { onSelect(s) },
-                            leading = { PlayButton(player.playing == s.uri) { player.toggle(s.uri) } },
-                            title = s.title,
-                            subtitle = formatDuration(s.durationMs),
-                            trailing = if (current?.mediaId == s.id) ({ Pill("Current") }) else null,
-                        )
-                    }
+                    ListRow(
+                        title = s.title,
+                        subtitle = formatDuration(s.durationMs),
+                        tabularSubtitle = true,
+                        selected = s.id == selectedId,
+                        onClick = { onSelect(s) },
+                        indent = indent,
+                        divider = !first,
+                        leading = { PlayButton(player.playing == s.uri, onClick = { player.toggle(s.uri) }) },
+                        trailing = if (current?.mediaId == s.id) ({ CurrentLabel() }) else null,
+                        modifier = Modifier.groupItem(first, last, cell),
+                    )
                 }
             }
         }
     }
 }
 
-/** How far each folder level is pushed in. */
-private val FolderIndent = 20.dp
+/** How far each folder level pushes in its symbol and name (the row stays full width). */
+private val FolderIndent = 16.dp
 
-/** A folder's title row: tap to show or hide what's in it. [count] includes its subfolders. */
-@Composable
-private fun FolderHeader(
-    name: String,
-    count: Int,
-    open: Boolean,
-    hasCurrent: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    Card(
-        onClick = onClick,
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        ),
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        Row(
-            Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Icon(
-                if (open) Icons.Rounded.FolderOpen else Icons.Rounded.Folder,
-                contentDescription = null,
-            )
-            Text(
-                name,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (hasCurrent) Pill("Current")
-            Text("$count", style = MaterialTheme.typography.labelLarge)
-            Icon(
-                if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                contentDescription = if (open) "Hide sounds" else "Show sounds",
-            )
-        }
-    }
-}
+/** Bars in a sound page's waveform: fewer and thicker than the editor's. */
+private const val DETAIL_BARS = 96
 
-/** Highlighted card showing what's set right now, with its own play button. */
-@Composable
-private fun CurrentCard(
-    type: SoundType,
-    current: CurrentDefault,
-    sound: Sound?,
-    player: PreviewPlayer,
-) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-        ),
-        shape = MaterialTheme.shapes.large,
-        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-    ) {
-        Row(
-            Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            BakeryLogo(48.dp)
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "Your ${type.label}",
-                    style = MaterialTheme.typography.labelLarge,
-                )
-                Text(
-                    current.title,
-                    style = MaterialTheme.typography.titleLarge,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (sound != null) PlayButton(player.playing == sound.uri) { player.toggle(sound.uri) }
-        }
+/** Waveforms already worked out while browsing, so going back to a sound is instant. */
+private class WaveCache {
+    private val map = object : LinkedHashMap<String, WaveData>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, WaveData>?) = size > 32
     }
+
+    operator fun get(sound: Sound): WaveData? = map[key(sound)]
+
+    operator fun set(sound: Sound, wave: WaveData) {
+        map[key(sound)] = wave
+    }
+
+    // A changed file gets a new size or length, so it is read again.
+    private fun key(sound: Sound) = "${sound.id}:${sound.sizeBytes}:${sound.durationMs}"
 }
 
 @Composable
@@ -612,107 +608,136 @@ private fun SoundDetail(
     isDefault: Boolean,
     canChange: Boolean,
     player: PreviewPlayer,
+    waves: WaveCache,
+    backLabel: String,
     onBack: (() -> Unit)?,
     onSetDefault: (Sound) -> Unit,
     onGrantAccess: () -> Unit,
     onEdit: (() -> Unit)?,
     onDelete: (() -> Unit)?,
 ) {
+    val context = LocalContext.current
     var confirm by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var explainAccess by remember { mutableStateOf(false) }
     val playing = player.playing == sound.uri
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        if (onBack != null) {
-            IconButton(onClick = onBack, modifier = Modifier.padding(8.dp)) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+    // The waveform is read off the main thread; a quiet placeholder shows meanwhile (and stays
+    // if the file can't be read, e.g. too long).
+    var wave by remember(sound) { mutableStateOf(waves[sound]) }
+    LaunchedEffect(sound) {
+        if (wave == null) {
+            runCatchingCancellable {
+                val analysis = AudioEngine.analyze(context.applicationContext, sound.uri)
+                withContext(Dispatchers.Default) { WaveData(analysis.bars(DETAIL_BARS), analysis.durationMs) }
+            }.onSuccess {
+                waves[sound] = it
+                wave = it
             }
         }
-        Card(
-            shape = MaterialTheme.shapes.large,
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            ),
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
+    }
+    var playhead by remember(sound) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(playing) {
+        playhead = null
+        while (playing) {
+            playhead = player.positionMs()
+            delay(40)
+        }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 24.dp),
+    ) {
+        if (onBack != null) BackBar(backLabel, onBack)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = GroupInset + 4.dp, end = GroupInset, top = if (onBack != null) 4.dp else 20.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Column(
-                Modifier.padding(24.dp).fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                BakeryLogo(96.dp)
+            if (isDefault) {
                 Text(
-                    sound.title,
-                    style = MaterialTheme.typography.headlineSmall,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
+                    "Current ${type.label}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
                 )
-                Text(
-                    "${formatDuration(sound.durationMs)} · ${formatSize(sound.sizeBytes)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    if (sound.folder.isEmpty()) sound.fileName else "${sound.folder}/${sound.fileName}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                FilledTonalButton(
-                    onClick = { player.toggle(sound.uri) },
-                    modifier = Modifier.widthIn(min = 200.dp),
-                ) {
-                    Icon(
-                        if (playing) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                    )
-                    Text(if (playing) "  Stop" else "  Play preview")
-                }
-                if (isDefault) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            "  This is your ${type.label}",
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                } else {
-                    // Two steps (button, then confirmation) so it can't be changed by accident.
-                    Button(
+            }
+            Text(
+                sound.title,
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                if (sound.folder.isEmpty()) sound.fileName else "${sound.folder}/${sound.fileName}",
+                style = MaterialTheme.typography.bodySmall,
+                color = secondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        val w = wave
+        Waveform(
+            w, startMs = 0, endMs = w?.durationMs ?: 0, playheadMs = playhead,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = GroupInset, vertical = 20.dp)
+                .height(120.dp),
+        )
+        Column(
+            Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PlayButton(playing, onClick = { player.toggle(sound.uri) }, prominent = true)
+            Text(
+                "${formatDuration(sound.durationMs)} · ${formatSize(sound.sizeBytes)}",
+                style = MaterialTheme.typography.bodySmall.tabular(),
+                color = secondary,
+            )
+        }
+
+        if (!isDefault || onEdit != null) {
+            Spacer(Modifier.height(24.dp))
+            Group {
+                if (!isDefault) {
+                    // Two steps (this, then a confirmation) so it can't be changed by accident.
+                    ListRow(
+                        "Set as ${type.label}…",
                         onClick = { if (canChange) confirm = true else explainAccess = true },
-                        modifier = Modifier.widthIn(min = 200.dp),
-                    ) { Text("Set as ${type.label}…") }
+                        leading = { Icon(typeIcon(type), contentDescription = null, tint = secondary) },
+                    )
                 }
                 if (onEdit != null) {
-                    OutlinedButton(onClick = onEdit, modifier = Modifier.widthIn(min = 200.dp)) {
-                        Icon(Icons.Rounded.ContentCut, contentDescription = null)
-                        Text("  Edit a copy")
-                    }
-                }
-                if (onDelete != null) {
-                    TextButton(
-                        onClick = { if (isDefault) confirmDelete = true else onDelete() },
-                        colors = ButtonDefaults.textButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error,
-                        ),
-                    ) {
-                        Icon(Icons.Rounded.Delete, contentDescription = null)
-                        Text("  Delete")
-                    }
-                }
-                if (type == SoundType.RINGTONE) {
-                    Text(
-                        "On dual-SIM phones this sets SIM 1. Use the desktop app for SIM 2.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ListRow(
+                        "Edit a copy",
+                        onClick = onEdit,
+                        divider = !isDefault,
+                        leading = { Icon(Icons.Rounded.ContentCut, contentDescription = null, tint = secondary) },
                     )
                 }
+            }
+        }
+        if (type == SoundType.RINGTONE) {
+            if (isDefault && onEdit == null) Spacer(Modifier.height(24.dp))
+            SectionFooter("On dual-SIM phones this sets SIM 1. Use the desktop app for SIM 2.")
+        }
+        if (onDelete != null) {
+            Spacer(Modifier.height(32.dp))
+            Group {
+                ListRow(
+                    "Delete",
+                    titleColor = MaterialTheme.colorScheme.error,
+                    onClick = { if (isDefault) confirmDelete = true else onDelete() },
+                    leading = {
+                        Icon(Icons.Rounded.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                    },
+                )
             }
         }
     }
@@ -747,6 +772,12 @@ private fun SoundDetail(
     if (explainAccess) {
         WriteSettingsDialog(type, onOpen = onGrantAccess) { explainAccess = false }
     }
+}
+
+private fun typeIcon(type: SoundType): ImageVector = when (type) {
+    SoundType.RINGTONE -> Icons.Rounded.MusicNote
+    SoundType.NOTIFICATION -> Icons.Rounded.NotificationsActive
+    SoundType.ALARM -> Icons.Rounded.Alarm
 }
 
 /** Opens the "Modify system settings" page for this app. */

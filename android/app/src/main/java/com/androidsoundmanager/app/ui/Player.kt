@@ -15,8 +15,17 @@ import androidx.compose.ui.platform.LocalContext
 /** Plays one sound at a time for previewing. Released automatically with the screen. */
 class PreviewPlayer(private val context: Context) {
     private var player: MediaPlayer? = null
+
+    /** Started playing (only then may its position be read). */
+    private var started = false
     var playing by mutableStateOf<Uri?>(null)
         private set
+
+    /** How far the playing sound has got, for drawing a playhead; null before it starts. */
+    fun positionMs(): Long? {
+        val p = player?.takeIf { started } ?: return null
+        return runCatching { p.currentPosition.toLong() }.getOrNull()
+    }
 
     fun toggle(uri: Uri) {
         if (playing == uri) stop() else play(uri)
@@ -26,7 +35,12 @@ class PreviewPlayer(private val context: Context) {
         stop()
         val p = newMediaPlayer(context, uri) ?: return
         // Callbacks come on the main thread; ones from a player already replaced are ignored.
-        p.setOnPreparedListener { if (player === it) it.start() }
+        p.setOnPreparedListener {
+            if (player === it) {
+                it.start()
+                started = true
+            }
+        }
         p.setOnCompletionListener { ended(it) }
         p.setOnErrorListener { mp, _, _ ->
             ended(mp)
@@ -52,6 +66,7 @@ class PreviewPlayer(private val context: Context) {
             release()
         }
         player = null
+        started = false
         playing = null
     }
 }

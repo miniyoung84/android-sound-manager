@@ -4,18 +4,22 @@ Kotlin + Jetpack Compose app that manages sounds on the phone itself.
 
 ## What it does (first version)
 
-- **Ringtones / Notifications / Alarms tabs:** list the sounds in each folder, preview them, and
-  see which one is the current default (★). Sounds in subfolders are grouped under folder
-  rows you tap to open or close; folders inside folders nest the same way, and a folder holding
-  the current default is marked.
-- **Set as default:** button, then a confirmation. The first time, Android asks you to allow
+- **Ringtones / Notifications / Alarms tabs:** the section's name as a large title (with how
+  many sounds it holds), then the sounds as one grouped list: preview each with its play
+  button, and the current default says "Current". Sounds in subfolders sit under folder rows
+  you tap to open or close; folders inside folders nest the same way, and a closed folder
+  holding the current default says so.
+- **A sound's page:** its waveform, one play button, length and size, then "Set as …" and
+  "Edit a copy", and Delete on its own at the bottom.
+- **Set as default:** tap it, then confirm. The first time, Android asks you to allow
   "Modify system settings" (the app explains why first).
-- **Add sound** button, with a menu:
+- **Add (+)** at the top, with a menu:
   - *One sound (open in editor)*: pick an audio or video file and edit a copy before saving.
   - *Several sounds*, *A folder*, *A zip file*: saved straight into the sound folders. A dialog
     first says how many sounds were found and which files are skipped (and why), and lets you
     pick Ringtones / Notifications / Alarms and an optional folder (e.g. `Games/Zelda`). Then
-    "Adding 5 of 40…" with Cancel, and a summary at the end; the folder that got them opens.
+    "Adding 5 of 40…" with Cancel; at the end a short note (or, if anything was skipped, the
+    list), and the folder that got them opens.
   - A picked folder becomes a subfolder with its name, keeping the folders inside. A zip does
     the same with the zip's name, or with its one top folder if everything is inside one.
     Loose files go straight into the chosen folder. At most 3 folder levels in all; deeper
@@ -27,14 +31,18 @@ Kotlin + Jetpack Compose app that manages sounds on the phone itself.
   add them all. In split screen you can also **drag** sound files or a zip from another app
   onto the list.
 - **Contacts tab:** search contacts, pick a ringtone for one (preview while choosing), confirm,
-  and undo. A contact whose ringtone isn't one of the listed sounds keeps it ("Keep current
-  ringtone") until you pick another. A "Message sound" button opens Settings > Conversations.
+  and undo (from the note that appears, or "Undo last change"). A contact whose ringtone isn't
+  one of the listed sounds keeps it ("Keep current ringtone") until you pick another. "Open
+  conversation settings" opens Settings > Conversations for message sounds.
 - **Permissions:** if you've told Android not to ask again, the "Allow access" button becomes
   "Open settings", and the app picks up the change when you come back.
 - **Fold layout:** on the inner screen (600 dp and wider) a side navigation rail plus list and
   details side by side; on the cover screen a bottom navigation bar and one pane at a time.
-- **Look:** The Bakery palette (golden crust, cream, cocoa, strawberry) in light and dark mode,
-  rounded cards, and the loaf-and-sound-wave logo (adaptive and themed launcher icons).
+- **Look:** neutral grouped lists (light gray and white, or black and near-black in dark mode)
+  with one caramel accent for the selected tab, the main button, what's playing, the waveform
+  and the word "Current". Things that went well are told in a short note at the bottom, not a
+  dialog. The cake logo is the launcher icon (adaptive and themed) and sits on the wide
+  navigation rail.
 
 ## Privacy and security
 

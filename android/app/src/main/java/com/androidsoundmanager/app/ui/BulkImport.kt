@@ -64,8 +64,17 @@ sealed interface Incoming {
  */
 class ImportRequest(val source: ImportSource, val permissions: DragAndDropPermissions? = null)
 
-/** How an import ended: [type] and [folder] received [added] sounds; [message] says what happened. */
-class ImportDone(val type: SoundType, val folder: String, val added: Int, val message: String)
+/**
+ * How an import ended: [type] and [folder] received [added] sounds; [message] says what happened.
+ * [problems]: something was skipped, stopped or failed, so [message] is a list worth reading.
+ */
+class ImportDone(
+    val type: SoundType,
+    val folder: String,
+    val added: Int,
+    val message: String,
+    val problems: Boolean,
+)
 
 private val importTypes = listOf(SoundType.RINGTONE, SoundType.NOTIFICATION, SoundType.ALARM)
 
@@ -253,9 +262,15 @@ fun BulkImportFlow(
                                 }
                                 finish(
                                     result.fold(
-                                        onSuccess = { ImportDone(chosen, it.folder, it.added, it.message) },
+                                        onSuccess = {
+                                            // Skipped files, a stop or an error come on lines
+                                            // after "Added 5 sounds to ...".
+                                            val problems = it.added == 0 || '\n' in it.message
+                                            ImportDone(chosen, it.folder, it.added, it.message, problems)
+                                        },
                                         onFailure = {
-                                            ImportDone(chosen, "", 0, "Couldn't add the sounds: ${it.message}")
+                                            val text = "Couldn't add the sounds: ${it.message}"
+                                            ImportDone(chosen, "", 0, text, problems = true)
                                         },
                                     ),
                                 )
